@@ -1,5 +1,25 @@
+diff --git a/core/config.h b/core/config.h
+index 3cb1b55..3872f40 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -54,6 +54,15 @@
+ #ifndef CONFIG_DMR_TRUNK
+ #define CONFIG_DMR_TRUNK		CONFIG_DMR
+ #endif
++// Tools > Trunk log (t3_ms.h): about 600 bytes of RAM, left out of the builds with the experimental Monitor Scan or
++// Morse tools, which leave no room for it
++#ifndef CONFIG_T3_LOG
++#if CONFIG_DMR_TRUNK && !(defined(CONFIG_MONITOR_SCAN) && CONFIG_MONITOR_SCAN) && !(defined(CONFIG_CW) && CONFIG_CW)
++#define CONFIG_T3_LOG			1
++#else
++#define CONFIG_T3_LOG			0
++#endif
++#endif
+ #ifndef CONFIG_DMR_TRUNK_TX
+ #define CONFIG_DMR_TRUNK_TX		CONFIG_DMR_TRUNK
+ #endif
 diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
-index 2205d5b..b41d4f3 100644
+index 2205d5b..cfd688c 100644
 --- a/core/dmr/trunk/t3_ms.c
 +++ b/core/dmr/trunk/t3_ms.c
 @@ -403,6 +403,8 @@ static void supl_sender(t3_ms_t *ms, uint32_t now, uint32_t src, uint32_t dst, b
@@ -11,7 +31,7 @@ index 2205d5b..b41d4f3 100644
  static void follow(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_t *c, bool group)
  {
  	const t3_grant_t *g = &p->u.grant;
-@@ -448,9 +450,123 @@ static void follow(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_
+@@ -448,9 +450,128 @@ static void follow(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_
  	ms->last_act_ms = now;
  	ms->asleep = false;
  	ms->st.followed++;
@@ -19,8 +39,9 @@ index 2205d5b..b41d4f3 100644
  	tune(ms, now, &ch, g->slot, true);
  }
  
-+// ---- Trunk log (t3_ms.h) ----
++// ---- Trunk log (t3_ms.h, CONFIG_T3_LOG) ----
 +
++#if CONFIG_T3_LOG
 +static struct {
 +	t3_log_entry_t e[T3_LOG_MAX];
 +	uint8_t head, n;		// head: the next slot written; n: entries held
@@ -131,11 +152,15 @@ index 2205d5b..b41d4f3 100644
 +	t3_log.head = 0;
 +	log_end();
 +}
++#else
++#define log_grant(ms, now, p, c)	((void)(ms), (void)(now), (void)(p), (void)(c))
++static void log_followed(uint32_t now, const t3_call_t *call) { (void)now; (void)call; }
++#endif
 +
  // A grant heard on the TSCC (camped) or on the payload channel (a move or a second call). chan is set when an
  // appended CG_AP gave the frequencies
  static void on_grant(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_t *chan)
-@@ -459,6 +575,14 @@ static void on_grant(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_cha
+@@ -459,6 +580,14 @@ static void on_grant(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_cha
  	if (ms->state == T3_CAMPED) {
  		ms->st.grants++;
  	}
@@ -248,7 +273,7 @@ index dfc5561..6bd39c9 100644
  		ui_strip_set(v != 0);
  		break;
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 8b69d40..f865235 100644
+index 8b69d40..6d24ee1 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -118,6 +118,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
@@ -267,7 +292,7 @@ index 8b69d40..f865235 100644
 +// The DMR Tier III grants the radio has heard on the control channel, its own talkgroups or not, newest first: who
 +// called whom, on which channel, how long ago. OK opens one; a long OK clears the log
 +
-+#if CONFIG_DMR_TRUNK
++#if CONFIG_T3_LOG
 +static uint8_t tlog_n;
 +static t3_log_entry_t tlog_sel;
 +
@@ -440,7 +465,7 @@ index 8b69d40..f865235 100644
  	if (i == T_SATELLITE)
  		return CONFIG_SATELLITE_TLE;
 +	if (i == T_TRUNK_LOG)
-+		return CONFIG_DMR_TRUNK;
++		return CONFIG_T3_LOG;
  	if (i == T_HOTSPOT || i == T_USB_NET || i == T_SFR)
  		return false;
  	if (i == T_RSSI_GRAPH)
@@ -473,7 +498,7 @@ index 8b69d40..f865235 100644
  #if CONFIG_SATELLITE_TLE
  		[T_SATELLITE] = TRN(SATELLITE_2, "Satellite"),
 +#endif
-+#if CONFIG_DMR_TRUNK
++#if CONFIG_T3_LOG
 +		[T_TRUNK_LOG] = TRN(TRUNK_LOG_TITLE, "Trunk log"),
  #endif
  	};
@@ -496,7 +521,7 @@ index 8b69d40..f865235 100644
  #if CONFIG_SATELLITE_TLE
  	case T_SATELLITE: ui_push(SCR_SATELLITE_PASSES, 0); break;
 +#endif
-+#if CONFIG_DMR_TRUNK
++#if CONFIG_T3_LOG
 +	case T_TRUNK_LOG: ui_push(SCR_TRUNK_LOG, 0); break;
  #endif
  	default: break;
@@ -576,12 +601,12 @@ index 8b69d40..f865235 100644
  	[SCR_DUAL] = &ui_dual_screen, [SCR_DUAL_PICK] = &ui_dual_pick_screen,
  	[SCR_DUAL_ZONE] = &ui_dual_zone_screen,
  #endif
-+#if CONFIG_DMR_TRUNK
++#if CONFIG_T3_LOG
 +	[SCR_TRUNK_LOG] = &trunk_log_screen, [SCR_TRUNK_CALL] = &trunk_call_screen,
 +#endif
  };
 diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
-index af5825d..b66ed2e 100644
+index af5825d..057a93c 100644
 --- a/core/ui/ui_nav.h
 +++ b/core/ui/ui_nav.h
 @@ -71,6 +71,10 @@ typedef enum {
@@ -589,7 +614,7 @@ index af5825d..b66ed2e 100644
  #if CONFIG_YSF
  	SCR_YSF_WX,
 +#endif
-+#if CONFIG_DMR_TRUNK
++#if CONFIG_T3_LOG
 +	SCR_TRUNK_LOG,			// Tools > Trunk log: the DMR Tier III grants heard
 +	SCR_TRUNK_CALL,			// one of them
  #endif
@@ -1090,13 +1115,14 @@ index 9f69e24..7955d84 100644
  WEAK void ui_svc_t3_dial(const char *digits) { (void)digits; }
  WEAK bool ui_svc_t3_cli(uint32_t gw, char *out, size_t len) { (void)gw; (void)out; (void)len; return false; }
 diff --git a/core/ui/ui_svc_trunk.c b/core/ui/ui_svc_trunk.c
-index 3011a60..7f4ef8b 100644
+index 3011a60..096a0e8 100644
 --- a/core/ui/ui_svc_trunk.c
 +++ b/core/ui/ui_svc_trunk.c
-@@ -28,6 +28,21 @@ bool ui_svc_t3_name(uint8_t n, char *name)
+@@ -28,6 +28,23 @@ bool ui_svc_t3_name(uint8_t n, char *name)
  	return radio_t3_name(n, name);
  }
  
++#if CONFIG_T3_LOG
 +uint8_t ui_svc_t3_log_count(void)
 +{
 +	return t3_log_count();
@@ -1111,6 +1137,7 @@ index 3011a60..7f4ef8b 100644
 +{
 +	t3_log_clear();
 +}
++#endif
 +
  void ui_svc_t3_poll(uint32_t id)
  {
@@ -1664,13 +1691,14 @@ index 07db24e..26eecf8 100644
  		if (arg != NULL && strcmp(arg, "loader") == 0) {	// the stub entry's (stub_entry.c show_banner)
  			ui_draw_splash(board.name, "a1b2c3d4", tr(STUB_ENTRY_LINE1), tr(STUB_ENTRY_LINE2));
 diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
-index 00224ea..5c9b098 100644
+index 00224ea..ec4b10b 100644
 --- a/tests/host/t3MsTest.c
 +++ b/tests/host/t3MsTest.c
-@@ -861,6 +861,36 @@ static void test_weak_reacquisition_grant(void)
+@@ -861,6 +861,39 @@ static void test_weak_reacquisition_grant(void)
  	CHECK(ms.state == T3_FOLLOW && ms.st.followed == 1 && last.slot == 2, "grant received after the weak search");
  }
  
++#if CONFIG_T3_LOG
 +// Tools > Trunk log: every grant heard, repeats folded into one entry, the followed call marked
 +static void test_log(void)
 +{
@@ -1701,26 +1729,30 @@ index 00224ea..5c9b098 100644
 +	CHECK(t3_log_count() == 0 && !t3_log_get(0, &e[0]), "cleared");
 +}
 +
++#endif
++
  static void test_stop(void)
  {
  	setup();
-@@ -889,6 +919,7 @@ int main(void)
+@@ -889,6 +922,9 @@ int main(void)
  	test_weak_reacquisition_grant();
  	test_weak_hold();
  	test_level_average();
++#if CONFIG_T3_LOG
 +	test_log();
++#endif
  	test_stop();
  	printf("t3MsTest: %d checks, %d failures\n", checks, failures);
  	return failures != 0;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 0c877fc..e97ce95 100644
+index 0c877fc..225cb6f 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -2303,6 +2303,24 @@ static void home_options_checks(void)
  }
  
  #if CONFIG_SCAN
-+#if CONFIG_DMR_TRUNK
++#if CONFIG_T3_LOG
 +// Tools > Trunk log: the grants heard, newest first, one opened, a long OK clears them
 +static void trunk_log_checks(void)
 +{
@@ -1768,7 +1800,7 @@ index 0c877fc..e97ce95 100644
  #endif
  	if (check_name_is_id() != 0)
  		return 1;
-+#if CONFIG_DMR_TRUNK
++#if CONFIG_T3_LOG
 +	trunk_log_checks();
 +#endif
  #if CONFIG_SCAN
