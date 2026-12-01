@@ -1,3 +1,188 @@
+diff --git a/core/dmr/trunk/t3_ms.c b/core/dmr/trunk/t3_ms.c
+index 2205d5b..0834a17 100644
+--- a/core/dmr/trunk/t3_ms.c
++++ b/core/dmr/trunk/t3_ms.c
+@@ -403,6 +403,8 @@ static void supl_sender(t3_ms_t *ms, uint32_t now, uint32_t src, uint32_t dst, b
+ #endif
+ }
+ 
++static void log_followed(uint32_t now, const t3_call_t *call);	// the trunk log, below
++
+ static void follow(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_t *c, bool group)
+ {
+ 	const t3_grant_t *g = &p->u.grant;
+@@ -448,9 +450,123 @@ static void follow(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_
+ 	ms->last_act_ms = now;
+ 	ms->asleep = false;
+ 	ms->st.followed++;
++	log_followed(now, &ms->call);
+ 	tune(ms, now, &ch, g->slot, true);
+ }
+ 
++// ---- Trunk log (t3_ms.h) ----
++
++static struct {
++	t3_log_entry_t e[T3_LOG_MAX];
++	uint8_t head, n;		// head: the next slot written; n: entries held
++	uint32_t seen;
++	volatile uint32_t seq;		// odd while being written
++} t3_log;
++
++#define T3_LOG_BARRIER()	__asm__ volatile("" ::: "memory")
++
++static void log_begin(void)
++{
++	t3_log.seq++;
++	T3_LOG_BARRIER();
++}
++
++static void log_end(void)
++{
++	T3_LOG_BARRIER();
++	t3_log.seq++;
++}
++
++static t3_log_entry_t *log_find(uint32_t now, uint32_t dst, uint32_t src, uint16_t lcn, uint8_t slot)
++{
++	for (uint8_t k = 0; k < t3_log.n; k++) {
++		t3_log_entry_t *e = &t3_log.e[(t3_log.head + T3_LOG_MAX - 1u - k) % T3_LOG_MAX];
++		if (e->dst == dst && e->lcn == lcn && e->slot == slot && (src == 0 || e->src == 0 || e->src == src) &&
++		    now - e->last_ms <= T3_LOG_FOLD_MS)
++			return e;
++	}
++	return NULL;
++}
++
++static void log_grant(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_t *c)
++{
++	const t3_grant_t *g = &p->u.grant;
++	uint8_t flags = 0;
++	if (p->op == T3_OP_TV_GRANT || p->op == T3_OP_BTV_GRANT || p->op == T3_OP_TD_GRANT || p->op == T3_OP_TD_GRANT_MI)
++		flags |= T3_LOG_GROUP;
++	if (p->op == T3_OP_PD_GRANT || p->op == T3_OP_TD_GRANT || p->op == T3_OP_PD_GRANT_MI || p->op == T3_OP_TD_GRANT_MI)
++		flags |= T3_LOG_DATA;
++	if (p->op == T3_OP_PV_GRANT_DX || p->op == T3_OP_PV_GRANT_DX + 1)
++		flags |= T3_LOG_DUPLEX;
++	if (g->emergency)
++		flags |= T3_LOG_EMERGENCY;
++	if (c == NULL)
++		flags |= T3_LOG_UNMAPPED;
++	if (is_me(ms, g->src))
++		flags |= T3_LOG_OURS;
++	uint16_t lcn = c != NULL ? c->lcn : g->lpcn;
++	log_begin();
++	t3_log_entry_t *e = log_find(now, g->dst, g->src, lcn, g->slot);
++	if (e != NULL) {
++		e->last_ms = now;
++		if (e->src == 0)
++			e->src = g->src;
++		e->flags |= flags & (T3_LOG_EMERGENCY | T3_LOG_OURS);
++	} else {
++		e = &t3_log.e[t3_log.head];
++		t3_log.head = (uint8_t)((t3_log.head + 1u) % T3_LOG_MAX);
++		if (t3_log.n < T3_LOG_MAX)
++			t3_log.n++;
++		t3_log.seen++;
++		e->first_ms = e->last_ms = now;
++		e->dst = g->dst;
++		e->src = g->src;
++		e->rx_hz = c != NULL ? c->rx_hz : 0;
++		e->lcn = lcn;
++		e->slot = g->slot;
++		e->flags = flags;
++	}
++	log_end();
++}
++
++// The call the engine has just followed: its log entry
++static void log_followed(uint32_t now, const t3_call_t *call)
++{
++	log_begin();
++	t3_log_entry_t *e = log_find(now, call->dst, call->src, call->chan.lcn, call->slot);
++	if (e != NULL)
++		e->flags |= T3_LOG_FOLLOWED;
++	log_end();
++}
++
++uint8_t t3_log_copy(t3_log_entry_t *out, uint8_t max, uint32_t *seen)
++{
++	uint8_t n = 0;
++	for (int tries = 0; tries < 8; tries++) {
++		uint32_t s = t3_log.seq;
++		T3_LOG_BARRIER();
++		if (s & 1u)
++			continue;
++		n = t3_log.n < max ? t3_log.n : max;
++		for (uint8_t k = 0; k < n; k++)
++			out[k] = t3_log.e[(t3_log.head + T3_LOG_MAX - 1u - k) % T3_LOG_MAX];
++		if (seen != NULL)
++			*seen = t3_log.seen;
++		T3_LOG_BARRIER();
++		if (t3_log.seq == s)
++			break;
++	}
++	return n;
++}
++
++void t3_log_clear(void)
++{
++	log_begin();
++	t3_log.n = 0;
++	t3_log.head = 0;
++	log_end();
++}
++
+ // A grant heard on the TSCC (camped) or on the payload channel (a move or a second call). chan is set when an
+ // appended CG_AP gave the frequencies
+ static void on_grant(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_chan_t *chan)
+@@ -459,6 +575,14 @@ static void on_grant(t3_ms_t *ms, uint32_t now, const t3_csbk_t *p, const t3_cha
+ 	if (ms->state == T3_CAMPED) {
+ 		ms->st.grants++;
+ 	}
++	{
++		// The trunk log takes every grant, before the radio decides whether to follow it
++		t3_chan_t lc;
++		const t3_chan_t *lp = chan;
++		if (lp == NULL && p->u.grant.lpcn != T3_LPCN_ABSOLUTE && chan_lookup(ms, p->u.grant.lpcn, &lc))
++			lp = &lc;
++		log_grant(ms, now, p, lp);
++	}
+ 	if (!wants_grant(ms, p, &group)) {
+ 		return;
+ 	}
+diff --git a/core/dmr/trunk/t3_ms.h b/core/dmr/trunk/t3_ms.h
+index 14d1610..72cbd00 100644
+--- a/core/dmr/trunk/t3_ms.h
++++ b/core/dmr/trunk/t3_ms.h
+@@ -590,4 +590,28 @@ bool t3_ms_wants_group(const t3_ms_t *ms, uint32_t tg, bool emergency);
+ const char *t3_state_name(t3_state_t s);
+ const char *t3_reg_name(t3_reg_t r);
+ 
++// The trunk log (Tools > Trunk log): every grant heard, the radio's own talkgroups or not, newest kept, a call's
++// repeated (late entry) grants folded into its first entry. Written by the radio task in the engine, read by the UI
++// with t3_log_copy (a sequence count, no lock: a copy torn by a write is taken again)
++#define T3_LOG_MAX		24
++#define T3_LOG_FOLD_MS		4000	// a grant repeated this soon after the last one heard is the same call
++#define T3_LOG_GROUP		0x01u	// a talkgroup call (else private)
++#define T3_LOG_EMERGENCY	0x02u
++#define T3_LOG_DATA		0x04u	// packet data (PD / TD grants)
++#define T3_LOG_FOLLOWED		0x08u	// the radio followed it
++#define T3_LOG_UNMAPPED		0x10u	// to a channel no plan knows: rx_hz 0
++#define T3_LOG_OURS		0x20u	// the radio asked for it
++#define T3_LOG_DUPLEX		0x40u
++typedef struct {
++	uint32_t first_ms, last_ms;	// the first and the last grant heard for the call
++	uint32_t dst, src;
++	uint32_t rx_hz;			// 0: unknown (T3_LOG_UNMAPPED)
++	uint16_t lcn;
++	uint8_t slot;
++	uint8_t flags;			// T3_LOG_*
++} t3_log_entry_t;
++// Up to max entries, newest first; returns how many. *seen (may be NULL): grants logged since boot
++uint8_t t3_log_copy(t3_log_entry_t *out, uint8_t max, uint32_t *seen);
++void t3_log_clear(void);
++
+ #endif
 diff --git a/core/settings/settings.c b/core/settings/settings.c
 index 4e6f8ec..f3d828f 100644
 --- a/core/settings/settings.c
@@ -62,7 +247,7 @@ index dfc5561..6bd39c9 100644
  		ui_strip_set(v != 0);
  		break;
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 8b69d40..fecd84b 100644
+index 8b69d40..62fdf62 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -118,6 +118,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
@@ -73,7 +258,237 @@ index 8b69d40..fecd84b 100644
  	sbuf_t b;
  	sb_init(&b, it->value, sizeof it->value);
  	if (e == HUB_MESSAGES && ui_st.unread) {
-@@ -8490,9 +8491,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -6971,6 +6972,167 @@ static const ui_scr_def_t roam_screen = {
+ 	.count = roam_count, .item = roam_item, .select = roam_select, .body = roam_body,
+ };
+ 
++// ======================= Trunk log (Tools, CONFIG_DMR_TRUNK) =======================
++// The DMR Tier III grants the radio has heard on the control channel, its own talkgroups or not, newest first: who
++// called whom, on which channel, how long ago. OK opens one; a long OK clears the log
++
++#if CONFIG_DMR_TRUNK
++static t3_log_entry_t tlog[T3_LOG_MAX];
++static uint8_t tlog_n;
++static t3_log_entry_t tlog_sel;
++
++// Contact names for the IDs shown, kept so a redraw doesn't search the codeplug again for every row
++#define TLOG_NAMES	8
++static struct {
++	uint32_t id;
++	bool group, used;
++	char name[CODEPLUG_NAME_LEN + 1];
++} tlog_names[TLOG_NAMES];
++static uint8_t tlog_name_next;
++
++static const char *tlog_name(uint32_t id, bool group)
++{
++	for (uint8_t k = 0; k < TLOG_NAMES; k++)
++		if (tlog_names[k].used && tlog_names[k].id == id && tlog_names[k].group == group)
++			return tlog_names[k].name;
++	uint8_t k = tlog_name_next;
++	tlog_name_next = (uint8_t)((tlog_name_next + 1u) % TLOG_NAMES);
++	tlog_names[k].id = id;
++	tlog_names[k].group = group;
++	tlog_names[k].used = true;
++	if (!ui_contact_name(id, group, tlog_names[k].name))
++		tlog_names[k].name[0] = '\0';
++	return tlog_names[k].name;
++}
++
++// "TG 3100 USA", or a radio's ID and its contact name
++static void tlog_who(sbuf_t *b, uint32_t id, bool group)
++{
++	if (group)
++		sb_str(b, "TG ");
++	sb_u32(b, id, 1);
++	const char *n = tlog_name(id, group);
++	if (n[0]) {
++		sb_chr(b, ' ');
++		sb_str(b, n);
++	}
++}
++
++static uint16_t tlog_count(void)
++{
++	tlog_n = ui_svc_t3_log(tlog, T3_LOG_MAX);
++	return tlog_n;
++}
++
++static void tlog_item(uint16_t i, ui_item_t *it)
++{
++	if (i >= tlog_n)
++		return;
++	const t3_log_entry_t *e = &tlog[i];
++	sbuf_t b;
++	sb_init(&b, it->label, sizeof it->label);
++	if (e->flags & T3_LOG_FOLLOWED)
++		sb_str(&b, GLYPH_ARROW);	// the radio followed it
++	tlog_who(&b, e->dst, e->flags & T3_LOG_GROUP);
++	sb_init(&b, it->value, sizeof it->value);
++	if (e->flags & T3_LOG_EMERGENCY) {
++		sb_str(&b, TR(TRUNK_LOG_EMERGENCY_SHORT, "EMER "));
++		it->flags |= UI_ITEM_WARN;
++	}
++	sb_age(&b, e->last_ms > ui_st.now_ms ? 0 : ui_st.now_ms - e->last_ms);
++}
++
++static void tlog_select(uint16_t i, bool hold)
++{
++	if (hold) {
++		ui_svc_t3_log_clear();
++		tlog_n = 0;
++		ui_toast(TR(TRUNK_LOG_CLEARED, "Trunk log cleared"));
++		return;
++	}
++	if (i >= tlog_n)
++		return;
++	tlog_sel = tlog[i];
++	ui_push(SCR_TRUNK_CALL, 0);
++}
++
++static const ui_scr_def_t trunk_log_screen = {
++	.name = "trunk_log", .flags = SF_LIST, .prefix = TRN(TRUNK_LOG_TITLE, "Trunk log"),
++	.hint = TRN(TRUNK_LOG_HINT, "OK details  Back"), .empty = TRN(TRUNK_LOG_EMPTY, "No trunked calls heard yet"),
++	.count = tlog_count, .item = tlog_item, .select = tlog_select,
++};
++
++enum { TC_TO, TC_FROM, TC_CALL, TC_CHANNEL, TC_FREQ, TC_HEARD, TC_LENGTH, TC_RADIO, TC_COUNT };
++
++static uint16_t tcall_count(void) { return TC_COUNT; }
++
++static void tcall_item(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t labels[TC_COUNT] = { TRN(TRUNK_LOG_TO, "To"), TRN(TRUNK_LOG_FROM, "From"),
++		TRN(TRUNK_LOG_CALL, "Call"), TRN(TRUNK_LOG_CHANNEL, "Channel"), TRN(APRS_LABEL_FREQUENCY, "Frequency"),
++		TRN(TRUNK_LOG_HEARD, "Heard"), TRN(TRUNK_LOG_LENGTH, "Length"), TRN(TRUNK_LOG_RADIO, "Radio") };
++	const t3_log_entry_t *e = &tlog_sel;
++	it->flags |= UI_ITEM_INFO;
++	str_copy(it->label, sizeof it->label, tr(labels[i]));
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	switch (i) {
++	case TC_TO:
++		tlog_who(&b, e->dst, e->flags & T3_LOG_GROUP);
++		break;
++	case TC_FROM:
++		if (e->src == 0)
++			sb_str(&b, "-");
++		else
++			tlog_who(&b, e->src, false);
++		break;
++	case TC_CALL:
++		sb_str(&b, (e->flags & T3_LOG_DATA) ? TR(TRUNK_LOG_DATA, "Data") : TR(TRUNK_LOG_VOICE, "Voice"));
++		sb_str(&b, ", ");
++		sb_str(&b, (e->flags & T3_LOG_GROUP) ? TR(TRUNK_LOG_GROUP, "group") : TR(TRUNK_LOG_PRIVATE, "private"));
++		if (e->flags & T3_LOG_EMERGENCY) {
++			sb_str(&b, TR(TRUNK_LOG_EMERGENCY, ", emergency"));
++			it->flags |= UI_ITEM_WARN;
++		}
++		break;
++	case TC_CHANNEL:
++		sb_str(&b, "LCN ");
++		sb_u32(&b, e->lcn, 1);
++		sb_str(&b, " TS");
++		sb_u32(&b, e->slot, 1);
++		break;
++	case TC_FREQ:
++		if (e->rx_hz != 0) {
++			sb_freq(&b, e->rx_hz);
++			sb_str(&b, " MHz");
++		} else {
++			sb_str(&b, TR(TRUNK_LOG_NOT_IN_PLAN, "Not in channel plan"));
++		}
++		break;
++	case TC_HEARD:
++		sb_age(&b, e->first_ms > ui_st.now_ms ? 0 : ui_st.now_ms - e->first_ms);
++		break;
++	case TC_LENGTH: {
++		uint32_t s = (e->last_ms - e->first_ms + 500u) / 1000u;
++		sb_u32(&b, s, 1);
++		sb_str(&b, " s");
++		break;
++	}
++	default:
++		sb_str(&b, (e->flags & T3_LOG_FOLLOWED) ? TR(TRUNK_LOG_FOLLOWED, "Followed") :
++			TR(TRUNK_LOG_NOT_FOLLOWED, "Not followed"));
++		if (e->flags & T3_LOG_OURS)
++			sb_str(&b, TR(TRUNK_LOG_OURS, ", our call"));
++		break;
++	}
++}
++
++static const ui_scr_def_t trunk_call_screen = {
++	.name = "trunk_call", .flags = SF_LIST, .prefix = TRN(TRUNK_LOG_CALL_TITLE, "Trunked call"),
++	.hint = TRN(HINT_BACK, "Back"), .count = tcall_count, .item = tcall_item,
++};
++#endif
++
+ // ======================= Crash log (Settings > Advanced, docs/spec/crash-log.md) =======================
+ // arg 0: from the menu (the record, the report's settings); arg 1: the prompt after the restart ("After a crash:
+ // Ask"). Only with the crash log; the report's rows only with the crash report
+@@ -7458,7 +7620,7 @@ static bool mixed_rx_start(void)
+ // Every tool keeps its number on every radio and build, so a key path (OK 6 7: Diagnostics; tests/hil/test_ui.py and the
+ // user guide) is the same everywhere. Numbers 3, 4 and 5 are reserved in this firmware.
+ enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
+-       T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW, T_SATELLITE, T_COUNT };
++       T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW, T_SATELLITE, T_TRUNK_LOG, T_COUNT };
+ 
+ // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
+ #if CONFIG_SCAN && CONFIG_UI_SETTINGS
+@@ -7471,6 +7633,8 @@ static bool tool_shown(uint16_t i)
+ {
+ 	if (i == T_SATELLITE)
+ 		return CONFIG_SATELLITE_TLE;
++	if (i == T_TRUNK_LOG)
++		return CONFIG_DMR_TRUNK;
+ 	if (i == T_HOTSPOT || i == T_USB_NET || i == T_SFR)
+ 		return false;
+ 	if (i == T_RSSI_GRAPH)
+@@ -7529,10 +7693,22 @@ static const char *tools_hint(void)
+ 	return hint;
+ }
+ 
++// The tools in list order: their own order, but Trunk log (last in number) shown right after APRS
++_Static_assert(T_TRUNK_LOG == T_COUNT - 1, "Trunk log is the last tool (tool_at)");
++static uint16_t tool_at(uint16_t k)
++{
++	if (k <= T_APRS)
++		return k;
++	if (k == T_APRS + 1u)
++		return T_TRUNK_LOG;
++	return k <= T_TRUNK_LOG ? (uint16_t)(k - 1u) : k;
++}
++
+ // The tool on list row `row`
+ static uint16_t tools_row(uint16_t row)
+ {
+-	for (uint16_t i = 0; i < T_COUNT; i++) {
++	for (uint16_t k = 0; k < T_COUNT; k++) {
++		uint16_t i = tool_at(k);
+ 		if (tool_shown(i) && row-- == 0)
+ 			return i;
+ 	}
+@@ -7558,6 +7734,9 @@ static void tools_item(uint16_t row, ui_item_t *it)
+ #endif
+ #if CONFIG_SATELLITE_TLE
+ 		[T_SATELLITE] = TRN(SATELLITE_2, "Satellite"),
++#endif
++#if CONFIG_DMR_TRUNK
++		[T_TRUNK_LOG] = TRN(TRUNK_LOG_TITLE, "Trunk log"),
+ #endif
+ 	};
+ 	uint16_t i = tools_row(row);
+@@ -7709,6 +7888,9 @@ static void tools_select(uint16_t row, bool hold)
+ 	case T_ZONE_OFFER: ui_push(SCR_OFFER, 0); break;
+ #if CONFIG_SATELLITE_TLE
+ 	case T_SATELLITE: ui_push(SCR_SATELLITE_PASSES, 0); break;
++#endif
++#if CONFIG_DMR_TRUNK
++	case T_TRUNK_LOG: ui_push(SCR_TRUNK_LOG, 0); break;
+ #endif
+ 	default: break;
+ 	}
+@@ -8490,9 +8672,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
@@ -86,7 +501,7 @@ index 8b69d40..fecd84b 100644
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT };
  static const tr_id_t n_theme[] = {
-@@ -8503,6 +8504,15 @@ static const tr_id_t n_theme[] = {
+@@ -8503,6 +8685,15 @@ static const tr_id_t n_theme[] = {
  #endif
  	TRN(SET_VALUE_THEME_LIGHT, "Light"),
  	TRN(SET_VALUE_THEME_HIGH_CONTRAST, "High contrast"), TRN(SET_VALUE_THEME_NIGHT, "Night (red)") };
@@ -102,7 +517,7 @@ index 8b69d40..fecd84b 100644
  static const int16_t v_accent[] = { UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL,
  				     UI_ACCENT_BLUE, UI_ACCENT_PURPLE, UI_ACCENT_PINK };
  static const tr_id_t n_accent[] = { TRN(VALUE_DEFAULT, "Default"), TRN(SET_VALUE_ACCENT_RED, "Red"),
-@@ -8796,6 +8806,8 @@ static const set_item_t s_display[] = {
+@@ -8796,6 +8987,8 @@ static const set_item_t s_display[] = {
  	TOGGLE(TRN(SET_LABEL_HOME_ZONE, "Zone name on Home"), "display current zone name", UI_SET_HOME_ZONE),
  #if CONFIG_UI_COLOR
  	LIST(TRN(SET_LABEL_HOME_TEXT_COLOR, "Home text color"), "home foreground", UI_SET_HOME_TEXT_COLOR, v_accent, n_accent),
@@ -111,7 +526,7 @@ index 8b69d40..fecd84b 100644
  #endif
  #if CONFIG_DUAL_WATCH
  	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
-@@ -9205,6 +9217,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+@@ -9205,6 +9398,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
  		break;
  	case ST_LIST:
  #if CONFIG_UI_KAWAII
@@ -122,7 +537,7 @@ index 8b69d40..fecd84b 100644
  		if (s->id == UI_SET_THEME && v == 0 && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != 0) {
  			sb_str(&b, TR(SET_VALUE_THEME_DARK, "Dark"));
  			break;
-@@ -9305,12 +9321,20 @@ static const char *set_why_not(const set_item_t *s)
+@@ -9305,12 +9502,20 @@ static const char *set_why_not(const set_item_t *s)
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_HOME_TEXT_COLOR:
@@ -144,6 +559,29 @@ index 8b69d40..fecd84b 100644
  		return NULL;
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
+@@ -10358,4 +10563,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ 	[SCR_DUAL] = &ui_dual_screen, [SCR_DUAL_PICK] = &ui_dual_pick_screen,
+ 	[SCR_DUAL_ZONE] = &ui_dual_zone_screen,
+ #endif
++#if CONFIG_DMR_TRUNK
++	[SCR_TRUNK_LOG] = &trunk_log_screen, [SCR_TRUNK_CALL] = &trunk_call_screen,
++#endif
+ };
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index af5825d..b66ed2e 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -71,6 +71,10 @@ typedef enum {
+ 	SCR_NEARBY_REPEATERS, SCR_APRS_FRAME, SCR_APRS_SCOPE, SCR_APRS_SONDE,
+ #if CONFIG_YSF
+ 	SCR_YSF_WX,
++#endif
++#if CONFIG_DMR_TRUNK
++	SCR_TRUNK_LOG,			// Tools > Trunk log: the DMR Tier III grants heard
++	SCR_TRUNK_CALL,			// one of them
+ #endif
+ 	SCR_COUNT
+ } ui_scr_t;
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
 index ad3742d..f9000ec 100644
 --- a/core/ui/ui_screens.c
@@ -522,10 +960,30 @@ index 6336d26..78e34e8 100644
  
  typedef struct {
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index 136b79b..d8bed4b 100644
+index 136b79b..24a578e 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
-@@ -505,11 +505,21 @@ typedef enum {
+@@ -16,6 +16,7 @@
+ #include "i18n.h"
+ #include "radio/radio.h"
+ #include "codeplug/zone_edit.h"
++#include "dmr/trunk/t3_ms.h"
+ #if CONFIG_SATELLITE_TLE
+ #include "satellite/store.h"
+ #endif
+@@ -217,7 +218,10 @@ bool ui_svc_roam(uint8_t cmd);			// radio_roam_cmd_t: zone on / off, roam now, l
+ // The system of channel num, read as ch (-1: not a trunked channel; 0xFF: it names none); *usable (may be NULL): the
+ // system is set up
+ int ui_svc_t3_channel(uint16_t num, const channel_t *ch, bool *usable);
+-bool ui_svc_t3_name(uint8_t n, char *name);	// system n's name (CODEPLUG_NAME_LEN + 1); false: no such system
++bool ui_svc_t3_name(uint8_t n, char *name);
++// Tools > Trunk log (CONFIG_DMR_TRUNK): the grants heard, newest first (t3_ms.h t3_log_copy); clear empties it
++uint8_t ui_svc_t3_log(t3_log_entry_t *out, uint8_t max);
++void ui_svc_t3_log_clear(void);	// system n's name (CODEPLUG_NAME_LEN + 1); false: no such system
+ void ui_svc_t3_poll(uint32_t id);	// poll an MS for its short data (radio_req_t3_poll)
+ // CONFIG_DMR_TRUNK_GW (else no-ops): the digits ("0-9*#", up to 16) the next call through a dialing gateway sends,
+ // and whether src is a dialing gateway on the system in use (false: no, or not this build); out: the caller's number
+@@ -505,11 +509,21 @@ typedef enum {
  	UI_SET_SCAN_CHANNEL_NUMBER,
  	UI_SET_FM_MDC_WHEN, UI_SET_DSTAR_DPRS,
  	UI_SET_VOX_LEVEL, UI_SET_VOX_TAIL_MS,
@@ -603,6 +1061,40 @@ index e48cdad..af5c096 100644
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_STRIP:
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 9f69e24..38dd54b 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -93,6 +93,8 @@ WEAK bool ui_svc_roam(uint8_t cmd) { (void)cmd; return false; }
+ #if CONFIG_DMR_TRUNK
+ WEAK int ui_svc_t3_channel(uint16_t num, const channel_t *ch, bool *usable) { (void)num; (void)ch; (void)usable; return -1; }
+ WEAK bool ui_svc_t3_name(uint8_t n, char *name) { (void)n; name[0] = '\0'; return false; }
++WEAK uint8_t ui_svc_t3_log(t3_log_entry_t *out, uint8_t max) { (void)out; (void)max; return 0; }
++WEAK void ui_svc_t3_log_clear(void) {}
+ WEAK void ui_svc_t3_poll(uint32_t id) { (void)id; }
+ WEAK void ui_svc_t3_dial(const char *digits) { (void)digits; }
+ WEAK bool ui_svc_t3_cli(uint32_t gw, char *out, size_t len) { (void)gw; (void)out; (void)len; return false; }
+diff --git a/core/ui/ui_svc_trunk.c b/core/ui/ui_svc_trunk.c
+index 3011a60..2d75451 100644
+--- a/core/ui/ui_svc_trunk.c
++++ b/core/ui/ui_svc_trunk.c
+@@ -28,6 +28,16 @@ bool ui_svc_t3_name(uint8_t n, char *name)
+ 	return radio_t3_name(n, name);
+ }
+ 
++uint8_t ui_svc_t3_log(t3_log_entry_t *out, uint8_t max)
++{
++	return t3_log_copy(out, max, NULL);
++}
++
++void ui_svc_t3_log_clear(void)
++{
++	t3_log_clear();
++}
++
+ void ui_svc_t3_poll(uint32_t id)
+ {
+ 	radio_req_t3_poll(id);
 diff --git a/core/ui/wtdw_icons.h b/core/ui/wtdw_icons.h
 new file mode 100644
 index 0000000..4972f06
@@ -1069,10 +1561,37 @@ index 099eab5..9249f49 100644
  
  | Rule | Why |
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index 07db24e..fda03c9 100644
+index 07db24e..810859e 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
-@@ -3006,12 +3006,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+@@ -1480,6 +1480,18 @@ int ui_svc_t3_channel(uint16_t num, const channel_t *ch, bool *usable)
+ 		*usable = num == 3;
+ 	return num == 3 ? 0 : 1;
+ }
++// The trunk log: script t3grant: adds a grant, newest first (t3_ms.h's order)
++static t3_log_entry_t sim_t3_log[T3_LOG_MAX];
++static uint8_t sim_t3_n;
++uint8_t ui_svc_t3_log(t3_log_entry_t *out, uint8_t max)
++{
++	uint8_t n = sim_t3_n < max ? sim_t3_n : max;
++	for (uint8_t k = 0; k < n; k++)
++		out[k] = sim_t3_log[sim_t3_n - 1u - k];
++	return n;
++}
++void ui_svc_t3_log_clear(void) { sim_t3_n = 0; }
++
+ bool ui_svc_t3_name(uint8_t n, char *name)
+ {
+ 	static const char *const names[] = { "County", "Metro" };
+@@ -2889,6 +2901,7 @@ static void advance(uint32_t ms)
+ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ {
+ 	emergency_on = false;
++	sim_t3_n = 0;
+ 	sim_foreign = sim_held = false;
+ 	disp.width = g->w;
+ 	disp.height = g->h;
+@@ -3006,12 +3019,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
  	ui_svc_setting_set(UI_SET_HINTS, 1);
  	ui_svc_setting_set(UI_SET_LARGE_TEXT, 0);
  #if CONFIG_UI_KAWAII
@@ -1088,11 +1607,119 @@ index 07db24e..fda03c9 100644
  	ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 0);
  	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
  	ui_svc_setting_set(UI_SET_TOT_S, 180);
+@@ -4074,6 +4089,34 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(200);
+ 		return true;
+ 	}
++	if (strcmp(t, "t3grant") == 0 && arg != NULL) {	// t3grant:<dst>,<src>,g|p,<lcn>,<slot>,<hz>[,e][,f][,d]: a trunked grant heard
++		char *p = arg;
++		t3_log_entry_t e = {0};
++		e.dst = (uint32_t)strtoul(p, &p, 10);
++		e.src = (uint32_t)strtoul(p + 1, &p, 10);
++		p++;
++		if (*p == 'g')
++			e.flags |= T3_LOG_GROUP;
++		p++;
++		e.lcn = (uint16_t)strtoul(p + 1, &p, 10);
++		e.slot = (uint8_t)strtoul(p + 1, &p, 10);
++		e.rx_hz = (uint32_t)strtoul(p + 1, &p, 10);
++		if (e.rx_hz == 0)
++			e.flags |= T3_LOG_UNMAPPED;
++		while (*p == ',') {
++			p++;
++			e.flags |= *p == 'e' ? T3_LOG_EMERGENCY : *p == 'f' ? T3_LOG_FOLLOWED : *p == 'd' ? T3_LOG_DATA : 0;
++			p++;
++		}
++		e.first_ms = sim_now();
++		e.last_ms = e.first_ms;
++		if (sim_t3_n == T3_LOG_MAX) {
++			memmove(sim_t3_log, sim_t3_log + 1, sizeof sim_t3_log - sizeof sim_t3_log[0]);
++			sim_t3_n--;
++		}
++		sim_t3_log[sim_t3_n++] = e;
++		return true;
++	}
+ 	if (strcmp(t, "splash") == 0) {		// the boot screen (last in a script: nothing redraws over it)
+ 		if (arg != NULL && strcmp(arg, "loader") == 0) {	// the stub entry's (stub_entry.c show_banner)
+ 			ui_draw_splash(board.name, "a1b2c3d4", tr(STUB_ENTRY_LINE1), tr(STUB_ENTRY_LINE2));
+diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
+index 00224ea..8d42a1d 100644
+--- a/tests/host/t3MsTest.c
++++ b/tests/host/t3MsTest.c
+@@ -861,6 +861,35 @@ static void test_weak_reacquisition_grant(void)
+ 	CHECK(ms.state == T3_FOLLOW && ms.st.followed == 1 && last.slot == 2, "grant received after the weak search");
+ }
+ 
++// Tools > Trunk log: every grant heard, repeats folded into one entry, the followed call marked
++static void test_log(void)
++{
++	setup();
++	t3_log_clear();
++	t3_ms_t ms;
++	hunt_to_ours(&ms);
++	t3_log_entry_t e[T3_LOG_MAX];
++	t3_csbk_t g = grant(T3_OP_TV_GRANT, 159, 1, TG_OTHER, 1234u);
++	send(&ms, 1, CC, &g);
++	adv(&ms, 500);
++	send(&ms, 1, CC, &g);	// the TSCC repeats it: the same call
++	g = grant(T3_OP_PV_GRANT, T3_LPCN_ABSOLUTE, 1, 1111u, 2222u);	// its frequencies missing: unmapped
++	send(&ms, 1, CC, &g);
++	g = grant(T3_OP_TV_GRANT, 159, 2, TG_A, 1234u);
++	send(&ms, 1, CC, &g);
++	uint32_t seen = 0;
++	uint8_t n = t3_log_copy(e, T3_LOG_MAX, &seen);
++	CHECK(n == 3 && seen >= 3, "three calls logged, got %u", n);
++	CHECK(e[0].dst == TG_A && (e[0].flags & (T3_LOG_GROUP | T3_LOG_FOLLOWED)) == (T3_LOG_GROUP | T3_LOG_FOLLOWED) &&
++	      e[0].rx_hz == RX(159) && e[0].slot == 2, "newest: the followed call to TG A");
++	CHECK(e[1].dst == 1111u && e[1].src == 2222u && !(e[1].flags & T3_LOG_GROUP) && (e[1].flags & T3_LOG_UNMAPPED) &&
++	      e[1].rx_hz == 0, "the private call to an unknown channel: %u %u %x %u", (unsigned)e[1].dst, (unsigned)e[1].src, e[1].flags, (unsigned)e[1].rx_hz);
++	CHECK(e[2].dst == TG_OTHER && !(e[2].flags & T3_LOG_FOLLOWED) && e[2].last_ms - e[2].first_ms == 500u,
++	      "the other talkgroup, its repeat folded in");
++	t3_log_clear();
++	CHECK(t3_log_copy(e, T3_LOG_MAX, NULL) == 0, "cleared");
++}
++
+ static void test_stop(void)
+ {
+ 	setup();
+@@ -889,6 +918,7 @@ int main(void)
+ 	test_weak_reacquisition_grant();
+ 	test_weak_hold();
+ 	test_level_average();
++	test_log();
+ 	test_stop();
+ 	printf("t3MsTest: %d checks, %d failures\n", checks, failures);
+ 	return failures != 0;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 0c877fc..5760733 100644
+index 0c877fc..45dda43 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -2376,6 +2376,13 @@ static void home_name_layout_checks(void)
+@@ -2303,6 +2303,24 @@ static void home_options_checks(void)
+ }
+ 
+ #if CONFIG_SCAN
++#if CONFIG_DMR_TRUNK
++// Tools > Trunk log: the grants heard, newest first, one opened, a long OK clears them
++static void trunk_log_checks(void)
++{
++	char err[240];
++	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++	if (!sim_run("ok 6 down down down down down expect:focus=Trunk_log ok expect:shows=No_trunked_calls_heard_yet back back back "
++		     "t3grant:91,2345678,g,160,1,453625000,f wait:2000 t3grant:3112345,3154321,p,161,2,0,e "
++		     "ok 6 down down down down down ok expect:focus=3112345 expect:shows=TG_91_World expect:shows=EMER "
++		     "down ok expect:shows=LCN_160_TS1 expect:shows=453.625_MHz expect:shows=2345678 expect:shows=Followed back "
++		     "up ok expect:shows=Not_in_channel_plan back long:ok expect:shows=No_trunked_calls_heard_yet",
++		     err, sizeof err)) {
++		printf("FAIL trunk log: %s\n", err);
++		fails++;
++	}
++}
++#endif
++
+ static void scan_channel_number_checks(void)
+ {
+ 	static const struct { const char *geom; unsigned style; bool pink; } cases[] = {
+@@ -2376,6 +2394,13 @@ static void home_name_layout_checks(void)
  	static const char frequency[] = "453.625";
  	char error[256], issues[1][160];
  	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
@@ -1106,7 +1733,7 @@ index 0c877fc..5760733 100644
  	int name = sim_text_height(channel), freq = sim_text_height(frequency);
  	if (name == 0 || freq <= name ||
  	    !sim_run("ok 7 2 down down down down down down down down down expect:shows=Large_channel_name ok long:back wait:2000",
-@@ -2408,7 +2415,7 @@ static void centered_home_checks(void)
+@@ -2408,7 +2433,7 @@ static void centered_home_checks(void)
  		char err[240] = "", issues[1][160];
  		sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
  		int old_height = ui_layout.strip_h;
@@ -1115,7 +1742,17 @@ index 0c877fc..5760733 100644
  			     "expect:shows=Centered_Home long:back wait:2000 expect:shows=Local_repeaters "
  			     "expect:centered=COUNTY_DMR expect:centered=TG_3100_USA", err, sizeof err) ||
  		    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_CENTERED || ui_layout.strip_h <= old_height ||
-@@ -2525,8 +2532,22 @@ int main(void)
+@@ -2517,6 +2542,9 @@ int main(void)
+ #endif
+ 	if (check_name_is_id() != 0)
+ 		return 1;
++#if CONFIG_DMR_TRUNK
++	trunk_log_checks();
++#endif
+ #if CONFIG_SCAN
+ 	scan_channel_number_checks();
+ #endif
+@@ -2525,8 +2553,22 @@ int main(void)
  	centered_home_checks();
  	{
  		char err[256];
