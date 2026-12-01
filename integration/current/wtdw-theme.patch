@@ -247,7 +247,7 @@ index dfc5561..6bd39c9 100644
  		ui_strip_set(v != 0);
  		break;
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 8b69d40..62fdf62 100644
+index 8b69d40..1ac53de 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -118,6 +118,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
@@ -448,13 +448,13 @@ index 8b69d40..62fdf62 100644
  	return hint;
  }
  
-+// The tools in list order: their own order, but Trunk log (last in number) shown right after APRS
++// The tools in list order: their own order, but Trunk log (last in the enum) shown right after Battery, as 0
 +_Static_assert(T_TRUNK_LOG == T_COUNT - 1, "Trunk log is the last tool (tool_at)");
 +static uint16_t tool_at(uint16_t k)
 +{
-+	if (k <= T_APRS)
++	if (k <= T_BATTERY)
 +		return k;
-+	if (k == T_APRS + 1u)
++	if (k == T_BATTERY + 1u)
 +		return T_TRUNK_LOG;
 +	return k <= T_TRUNK_LOG ? (uint16_t)(k - 1u) : k;
 +}
@@ -478,7 +478,20 @@ index 8b69d40..62fdf62 100644
  #endif
  	};
  	uint16_t i = tools_row(row);
-@@ -7709,6 +7888,9 @@ static void tools_select(uint16_t row, bool hold)
+@@ -7567,6 +7746,12 @@ static void tools_item(uint16_t row, ui_item_t *it)
+ 		TR(TITLE_SUPPLY, "Supply") :
+ 		 tr(names[i]));
+ 	item_num(it, (uint16_t)(i + 1u));	// the tool's own number, not its row (see the enum)
++#if CONFIG_ZONE_SHARE
++	if (i == T_TRUNK_LOG && !offer_waiting())
++#else
++	if (i == T_TRUNK_LOG)
++#endif
++		it->num = '0';	// 10, after Battery's 9; a waiting zone offer keeps 0 for itself
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
+ 	switch (i) {
+@@ -7709,6 +7894,9 @@ static void tools_select(uint16_t row, bool hold)
  	case T_ZONE_OFFER: ui_push(SCR_OFFER, 0); break;
  #if CONFIG_SATELLITE_TLE
  	case T_SATELLITE: ui_push(SCR_SATELLITE_PASSES, 0); break;
@@ -488,7 +501,7 @@ index 8b69d40..62fdf62 100644
  #endif
  	default: break;
  	}
-@@ -8490,9 +8672,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -8490,9 +8678,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
@@ -501,7 +514,7 @@ index 8b69d40..62fdf62 100644
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT };
  static const tr_id_t n_theme[] = {
-@@ -8503,6 +8685,15 @@ static const tr_id_t n_theme[] = {
+@@ -8503,6 +8691,15 @@ static const tr_id_t n_theme[] = {
  #endif
  	TRN(SET_VALUE_THEME_LIGHT, "Light"),
  	TRN(SET_VALUE_THEME_HIGH_CONTRAST, "High contrast"), TRN(SET_VALUE_THEME_NIGHT, "Night (red)") };
@@ -517,7 +530,7 @@ index 8b69d40..62fdf62 100644
  static const int16_t v_accent[] = { UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL,
  				     UI_ACCENT_BLUE, UI_ACCENT_PURPLE, UI_ACCENT_PINK };
  static const tr_id_t n_accent[] = { TRN(VALUE_DEFAULT, "Default"), TRN(SET_VALUE_ACCENT_RED, "Red"),
-@@ -8796,6 +8987,8 @@ static const set_item_t s_display[] = {
+@@ -8796,6 +8993,8 @@ static const set_item_t s_display[] = {
  	TOGGLE(TRN(SET_LABEL_HOME_ZONE, "Zone name on Home"), "display current zone name", UI_SET_HOME_ZONE),
  #if CONFIG_UI_COLOR
  	LIST(TRN(SET_LABEL_HOME_TEXT_COLOR, "Home text color"), "home foreground", UI_SET_HOME_TEXT_COLOR, v_accent, n_accent),
@@ -526,7 +539,7 @@ index 8b69d40..62fdf62 100644
  #endif
  #if CONFIG_DUAL_WATCH
  	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
-@@ -9205,6 +9398,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+@@ -9205,6 +9404,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
  		break;
  	case ST_LIST:
  #if CONFIG_UI_KAWAII
@@ -537,7 +550,7 @@ index 8b69d40..62fdf62 100644
  		if (s->id == UI_SET_THEME && v == 0 && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != 0) {
  			sb_str(&b, TR(SET_VALUE_THEME_DARK, "Dark"));
  			break;
-@@ -9305,12 +9502,20 @@ static const char *set_why_not(const set_item_t *s)
+@@ -9305,12 +9508,20 @@ static const char *set_why_not(const set_item_t *s)
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_HOME_TEXT_COLOR:
@@ -559,7 +572,7 @@ index 8b69d40..62fdf62 100644
  		return NULL;
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
-@@ -10358,4 +10563,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+@@ -10358,4 +10569,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
  	[SCR_DUAL] = &ui_dual_screen, [SCR_DUAL_PICK] = &ui_dual_pick_screen,
  	[SCR_DUAL_ZONE] = &ui_dual_zone_screen,
  #endif
@@ -1691,7 +1704,7 @@ index 00224ea..8d42a1d 100644
  	printf("t3MsTest: %d checks, %d failures\n", checks, failures);
  	return failures != 0;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 0c877fc..45dda43 100644
+index 0c877fc..e97ce95 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -2303,6 +2303,24 @@ static void home_options_checks(void)
@@ -1704,9 +1717,9 @@ index 0c877fc..45dda43 100644
 +{
 +	char err[240];
 +	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
-+	if (!sim_run("ok 6 down down down down down expect:focus=Trunk_log ok expect:shows=No_trunked_calls_heard_yet back back back "
++	if (!sim_run("ok 6 down down down down down down expect:focus=Trunk_log back back ok 6 0 expect:shows=No_trunked_calls_heard_yet back back back "
 +		     "t3grant:91,2345678,g,160,1,453625000,f wait:2000 t3grant:3112345,3154321,p,161,2,0,e "
-+		     "ok 6 down down down down down ok expect:focus=3112345 expect:shows=TG_91_World expect:shows=EMER "
++		     "ok 6 0 expect:focus=3112345 expect:shows=TG_91_World expect:shows=EMER "
 +		     "down ok expect:shows=LCN_160_TS1 expect:shows=453.625_MHz expect:shows=2345678 expect:shows=Followed back "
 +		     "up ok expect:shows=Not_in_channel_plan back long:ok expect:shows=No_trunked_calls_heard_yet",
 +		     err, sizeof err)) {
