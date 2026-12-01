@@ -62,10 +62,18 @@ index dfc5561..6bd39c9 100644
  		ui_strip_set(v != 0);
  		break;
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 8b69d40..35eb693 100644
+index 8b69d40..fecd84b 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -8490,9 +8490,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -118,6 +118,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
+ 	uint8_t e = hub_entry(i);
+ 	str_copy(it->label, sizeof it->label, tr(names[e]));
+ 	item_num(it, e);
++	it->icon = (uint8_t)(UI_ICON_LAST_CALLER + e);	// HUB_* order
+ 	sbuf_t b;
+ 	sb_init(&b, it->value, sizeof it->value);
+ 	if (e == HUB_MESSAGES && ui_st.unread) {
+@@ -8490,9 +8491,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
@@ -78,7 +86,7 @@ index 8b69d40..35eb693 100644
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT };
  static const tr_id_t n_theme[] = {
-@@ -8503,6 +8503,15 @@ static const tr_id_t n_theme[] = {
+@@ -8503,6 +8504,15 @@ static const tr_id_t n_theme[] = {
  #endif
  	TRN(SET_VALUE_THEME_LIGHT, "Light"),
  	TRN(SET_VALUE_THEME_HIGH_CONTRAST, "High contrast"), TRN(SET_VALUE_THEME_NIGHT, "Night (red)") };
@@ -94,7 +102,7 @@ index 8b69d40..35eb693 100644
  static const int16_t v_accent[] = { UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL,
  				     UI_ACCENT_BLUE, UI_ACCENT_PURPLE, UI_ACCENT_PINK };
  static const tr_id_t n_accent[] = { TRN(VALUE_DEFAULT, "Default"), TRN(SET_VALUE_ACCENT_RED, "Red"),
-@@ -8796,6 +8805,8 @@ static const set_item_t s_display[] = {
+@@ -8796,6 +8806,8 @@ static const set_item_t s_display[] = {
  	TOGGLE(TRN(SET_LABEL_HOME_ZONE, "Zone name on Home"), "display current zone name", UI_SET_HOME_ZONE),
  #if CONFIG_UI_COLOR
  	LIST(TRN(SET_LABEL_HOME_TEXT_COLOR, "Home text color"), "home foreground", UI_SET_HOME_TEXT_COLOR, v_accent, n_accent),
@@ -103,7 +111,7 @@ index 8b69d40..35eb693 100644
  #endif
  #if CONFIG_DUAL_WATCH
  	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
-@@ -9205,6 +9216,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+@@ -9205,6 +9217,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
  		break;
  	case ST_LIST:
  #if CONFIG_UI_KAWAII
@@ -114,7 +122,7 @@ index 8b69d40..35eb693 100644
  		if (s->id == UI_SET_THEME && v == 0 && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != 0) {
  			sb_str(&b, TR(SET_VALUE_THEME_DARK, "Dark"));
  			break;
-@@ -9305,12 +9320,20 @@ static const char *set_why_not(const set_item_t *s)
+@@ -9305,12 +9321,20 @@ static const char *set_why_not(const set_item_t *s)
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_HOME_TEXT_COLOR:
@@ -137,10 +145,10 @@ index 8b69d40..35eb693 100644
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index ad3742d..9cc725b 100644
+index ad3742d..f9000ec 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
-@@ -39,9 +39,19 @@ static uint8_t ui_theme;
+@@ -39,9 +39,20 @@ static uint8_t ui_theme;
  
  static uint8_t ui_accent;	// UI_ACCENT_*
  static bool ui_strip_fill;
@@ -157,10 +165,11 @@ index ad3742d..9cc725b 100644
  #if CONFIG_UI_KAWAII
  #include "kawaii_photo.h"
 +#include "wtdw_logo.h"
++#include "wtdw_icons.h"
  #define ROSE_PAPER RGB565(255, 240, 245)
  #define ROSE_CARD RGB565(255, 250, 252)
  #define ROSE_SOFT RGB565(255, 213, 229)
-@@ -63,6 +73,7 @@ void ui_visual_style_set(uint8_t style)
+@@ -63,6 +74,7 @@ void ui_visual_style_set(uint8_t style)
  	if (ui_style != style) {
  		ui_style = style;
  		ui_layout_init();
@@ -168,7 +177,7 @@ index ad3742d..9cc725b 100644
  	}
  }
  
-@@ -76,6 +87,17 @@ static bool kawaii(void)
+@@ -76,6 +88,17 @@ static bool kawaii(void)
  	return ui_theme != UI_THEME_NIGHT && ui_style == UI_STYLE_PINK && ui_style_available();
  }
  
@@ -186,7 +195,7 @@ index ad3742d..9cc725b 100644
  static bool centered_home(void)
  {
  	return ui_style == UI_STYLE_CENTERED && ui_style_available();
-@@ -163,9 +185,59 @@ static void kawaii_boot(const char *board_name, const char *version, const char
+@@ -163,9 +186,59 @@ static void kawaii_boot(const char *board_name, const char *version, const char
  	sb_str(&b, version);
  	kawaii_center(ui_layout.tiny, h - ui_layout.tiny->h - 2, foot, ROSE_INK);
  }
@@ -246,7 +255,7 @@ index ad3742d..9cc725b 100644
  #endif
  
  static const color_t acc[UI_ACCENT_COUNT] = {
-@@ -210,6 +282,12 @@ static void accent_apply(void)
+@@ -210,6 +283,12 @@ static void accent_apply(void)
  	};
  	uint8_t a = ui_accent < UI_ACCENT_COUNT ? ui_accent : UI_ACCENT_DEFAULT;
  	color_t c = acc[a];
@@ -259,7 +268,7 @@ index ad3742d..9cc725b 100644
  	if (a == UI_ACCENT_DEFAULT && ui_theme == 2)
  		c = RGB565(255, 255, 255);	// high contrast has no gray: its default strip is white
  	ui_col.strip_bg = c;
-@@ -229,6 +307,103 @@ static void accent_apply(void)
+@@ -229,6 +308,103 @@ static void accent_apply(void)
  #endif
  }
  
@@ -363,7 +372,7 @@ index ad3742d..9cc725b 100644
  void ui_theme_set(uint8_t theme)
  {
  	if (!CONFIG_UI_COLOR || theme >= UI_THEME_COUNT)
-@@ -298,7 +473,22 @@ void ui_theme_set(uint8_t theme)
+@@ -298,7 +474,22 @@ void ui_theme_set(uint8_t theme)
  		ui_col.priv = ROSE_ACCENT;
  	}
  #endif
@@ -386,7 +395,7 @@ index ad3742d..9cc725b 100644
  }
  
  uint8_t ui_theme_get(void) { return ui_theme; }
-@@ -1264,6 +1454,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
+@@ -1264,6 +1455,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
  		kawaii_boot(board_name, version, line1, line2);
  		return;
  	}
@@ -397,8 +406,97 @@ index ad3742d..9cc725b 100644
  #endif
  	int w = gfx_width(), h = gfx_height();
  	const ui_layout_t *L = &ui_layout;
+@@ -4787,6 +4982,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
+ 	if (top + capacity < l->count)
+ 		gfx_fill(w - 3, bottom - 4, 3, 3, ui_col.priv);
+ }
++
++static void wtdw_icon(int x, int y, uint8_t icon, color_t c)
++{
++	if (icon == UI_ICON_NONE || icon >= UI_ICON_COUNT)
++		return;
++	const uint32_t *rows = wtdw_icons[icon - 1];
++	for (int r = 0; r < 24; r++)
++		for (int b = 0; b < 24; b++)
++			if (rows[r] & (1ul << (23 - b)))
++				gfx_pixel(x + b, y + r, c);
++}
++
++// The WTDW hub: RadioFoundry's destinations as two columns of tiles, each with its picture, its name and its key's
++// digit; the zone (or a count of new messages) small under the name. No ornaments: the focus is the filled tile
++static void wtdw_grid(const ui_list_t *l, int y, int bottom)
++{
++	const ui_layout_t *L = &ui_layout;
++	int w = gfx_width();
++	int rows = (int)((l->count + 1u) / 2u);
++	int pitch = (bottom - y) / (rows < 4 ? 4 : rows);
++	if (pitch < 52) {
++		pitch = 52;
++		rows = (bottom - y) / pitch;
++		if (rows < 1)
++			rows = 1;
++	}
++	uint16_t capacity = (uint16_t)(2 * rows), top = l->top != NULL ? *l->top : 0;
++	top &= (uint16_t)~1u;
++	if (l->focus < top)
++		top = l->focus & (uint16_t)~1u;
++	if (l->focus >= top + capacity)
++		top = (uint16_t)((l->focus / 2u - rows + 1u) * 2u);
++	if (l->top != NULL)
++		*l->top = top;
++	for (uint16_t i = top; i < l->count && i < top + capacity; i++) {
++		ui_item_t it = {0};
++		l->item(i, &it);
++		int col = (i - top) % 2, row = (i - top) / 2;
++		int x = col * (w / 2) + 3, ty = y + row * pitch + 3, cw = w / 2 - 6, ch = pitch - 6;
++		bool focus = i == l->focus;
++		color_t card = focus ? ui_col.focus : ui_col.hint_bg;
++		color_t fg = focus ? ui_col.focus_fg : (it.flags & UI_ITEM_DIM) ? ui_col.dim : ui_col.fg;
++		kawaii_card(x, ty, cw, ch, focus ? ui_col.focus : ui_col.line);	// a one pixel rim on the idle tiles
++		kawaii_card(x + 1, ty + 1, cw - 2, ch - 2, card);
++		char key[2] = { it.num, 0 };
++		if (it.num)
++			gfx_text(L->tiny, x + cw - L->tiny->w - 5, ty + 3, key, focus ? fg : ui_col.dim);
++		wtdw_icon(x + (cw - 24) / 2, ty + 6, it.icon, focus ? fg : ui_col.priv);
++		char fit[48];
++		const font_t *lf = gfx_text_width(L->small, it.label) <= cw - 8 ? L->small : L->tiny;
++		gfx_text_fit(lf, it.label, cw - 8, fit, sizeof fit);
++		int ly = ty + 33;
++		gfx_text(lf, x + (cw - gfx_text_width(lf, fit)) / 2, ly, fit, fg);
++		ly += lf->h;
++		if (it.value[0] && ly + L->tiny->h <= ty + ch - 1) {
++			gfx_text_fit(L->tiny, it.value, cw - 8, fit, sizeof fit);
++			gfx_text(L->tiny, x + (cw - gfx_text_width(L->tiny, fit)) / 2, ly,
++				 fit, focus ? fg : (it.flags & UI_ITEM_WARN) ? ui_col.warn : ui_col.dim);
++		}
++	}
++	if (top > 0)
++		gfx_fill(w - 3, y, 3, 3, ui_col.priv);
++	if (top + capacity < l->count)
++		gfx_fill(w - 3, bottom - 4, 3, 3, ui_col.priv);
++}
+ #endif
+ 
+ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
+@@ -4809,6 +5069,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
+ 		ui_draw_bottom(s, l->hint);
+ 		return;
+ 	}
++	if (wtdw() && ui_style_available() && l->grid && l->body == NULL && l->count > 0) {
++		ui_item_t first = {0};
++		l->item(0, &first);
++		if (first.icon != UI_ICON_NONE) {	// the hub: tiles; Tools and Settings stay lists
++			wtdw_grid(l, y, y_end);
++			ui_draw_banner(s);
++			ui_draw_bottom(s, l->hint);
++			return;
++		}
++	}
+ #endif
+ 	if (l->body != NULL) {
+ 		y = wrap_text(f, l->body, y, list_body_end(l, y, y_end), true, ui_col.fg);
 diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
-index 6336d26..8698b02 100644
+index 6336d26..78e34e8 100644
 --- a/core/ui/ui_screens.h
 +++ b/core/ui/ui_screens.h
 @@ -209,6 +209,8 @@ extern ui_colors_t ui_col;
@@ -410,6 +508,19 @@ index 6336d26..8698b02 100644
  #if CONFIG_UI_KAWAII
  bool ui_style_available(void);
  void ui_visual_style_set(uint8_t style);
+@@ -249,8 +251,12 @@ typedef struct {
+ 	char value[44];		// may hold text alternates (font.h); an empty last alternate leaves the value out
+ 	char num;		// key shown before the label ('1'..'9', '0'), 0 = none
+ 	uint8_t flags;
++	uint8_t icon;		// UI_ICON_*: the WTDW style's tile picture (the hub's destinations), 0 = none
+ } ui_item_t;
+ 
++enum { UI_ICON_NONE, UI_ICON_LAST_CALLER, UI_ICON_CONTACTS, UI_ICON_MESSAGES, UI_ICON_RECENT, UI_ICON_ZONES,
++	UI_ICON_CHANNELS, UI_ICON_TOOLS, UI_ICON_SETTINGS, UI_ICON_COUNT };
++
+ typedef void (*ui_item_fn)(uint16_t i, ui_item_t *it);
+ 
+ typedef struct {
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
 index 136b79b..d8bed4b 100644
 --- a/core/ui/ui_svc.h
@@ -492,6 +603,23 @@ index e48cdad..af5c096 100644
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_STRIP:
+diff --git a/core/ui/wtdw_icons.h b/core/ui/wtdw_icons.h
+new file mode 100644
+index 0000000..4972f06
+--- /dev/null
++++ b/core/ui/wtdw_icons.h
+@@ -0,0 +1,11 @@
++// WTDW hub icons, 24 x 24, one bit a pixel: a row per word, bit 23 the left pixel (UI_ICON_* - 1)
++static const uint32_t wtdw_icons[8][24] = {
++	{ /* phone */ 0x000000, 0x000000, 0x000000, 0x007C00, 0x007F80, 0x007FE0, 0x0001F0, 0x000078, 0x000038, 0x000018, 0x000018, 0x010018, 0x030038, 0x0F0038, 0x1F80F0, 0x3FFFE0, 0x7FFFC0, 0x1F8000, 0x0F0000, 0x070000, 0x030000, 0x010000, 0x000000, 0x000000 },
++	{ /* person */ 0x000000, 0x000000, 0x003C00, 0x007E00, 0x00FF00, 0x00FF80, 0x01FF80, 0x01FF80, 0x00FF00, 0x007F00, 0x003E00, 0x000000, 0x000000, 0x007E00, 0x01FF80, 0x03FFC0, 0x07FFE0, 0x0FFFF0, 0x0FFFF0, 0x0FFFF8, 0x1FFFF8, 0x1FFFF8, 0x1FFFF8, 0x000000 },
++	{ /* bubble */ 0x000000, 0x000000, 0x000000, 0x0FFFF0, 0x1FFFF8, 0x3FFFFC, 0x3FFFFC, 0x3FFFFC, 0x3FFFFC, 0x3CE73C, 0x3CE73C, 0x3FFFFC, 0x3FFFFC, 0x3FFFFC, 0x3FFFFC, 0x1FFFFC, 0x0FFFF8, 0x03E000, 0x03C000, 0x070000, 0x060000, 0x040000, 0x000000, 0x000000 },
++	{ /* stopwatch */ 0x000000, 0x003C00, 0x003C00, 0x001C18, 0x001838, 0x007E30, 0x01FF80, 0x03C1C0, 0x0718E0, 0x0E1870, 0x0C1838, 0x1C1818, 0x181818, 0x181818, 0x181C18, 0x180F18, 0x180318, 0x0C0038, 0x0E0030, 0x070070, 0x0381E0, 0x01FFC0, 0x00FF00, 0x000000 },
++	{ /* pie */ 0x000000, 0x000380, 0x0003E0, 0x00E3F0, 0x03E3F8, 0x07E3FC, 0x0FE3FE, 0x1FE3FE, 0x1FE3FE, 0x3FE3FE, 0x3FE000, 0x3FE000, 0x3FFFF0, 0x3FFFF0, 0x3FFFF0, 0x1FFFF0, 0x1FFFE0, 0x0FFFE0, 0x07FFC0, 0x03FF80, 0x01FE00, 0x000000, 0x000000, 0x000000 },
++	{ /* hash */ 0x000000, 0x000000, 0x0060C0, 0x0060C0, 0x0060C0, 0x00E1C0, 0x00E1C0, 0x1FFFF8, 0x1FFFF8, 0x1FFFF8, 0x00C180, 0x01C380, 0x01C380, 0x01C380, 0x1FFFF8, 0x1FFFF8, 0x1FFFF8, 0x018300, 0x038700, 0x038700, 0x038700, 0x030600, 0x000000, 0x000000 },
++	{ /* wrench */ 0x000000, 0x000080, 0x000710, 0x000E08, 0x001C04, 0x001C00, 0x001E00, 0x003F00, 0x003F86, 0x001FCE, 0x001FFC, 0x003FF8, 0x007FF0, 0x00FDE0, 0x01F800, 0x03F000, 0x07E000, 0x0FC000, 0x1F8000, 0x1F0000, 0x0E0000, 0x000000, 0x000000, 0x000000 },
++	{ /* cog */ 0x000000, 0x003C00, 0x003C00, 0x043C20, 0x0E3C70, 0x1FFFF8, 0x0FFFF0, 0x07FFE0, 0x07FFE0, 0x07E3E0, 0x7FC1FE, 0x7F81FE, 0x7F81FE, 0x7F81FE, 0x07C3E0, 0x07FFE0, 0x07FFE0, 0x0FFFF0, 0x1FFFF8, 0x0E3C70, 0x043C20, 0x003C00, 0x003C00, 0x000000 },
++};
 diff --git a/core/ui/wtdw_logo.h b/core/ui/wtdw_logo.h
 new file mode 100644
 index 0000000..6dd9ae1
