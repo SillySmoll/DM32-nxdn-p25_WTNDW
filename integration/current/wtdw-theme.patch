@@ -61,11 +61,148 @@ index dfc5561..6bd39c9 100644
  	case UI_SET_STRIP:
  		ui_strip_set(v != 0);
  		break;
+diff --git a/core/ui/ui_aprs.c b/core/ui/ui_aprs.c
+index fab2416..8acd370 100644
+--- a/core/ui/ui_aprs.c
++++ b/core/ui/ui_aprs.c
+@@ -271,9 +271,13 @@ static void aprs_select(uint16_t i, bool hold)
+ 		if (board.afsk == NULL && !CONFIG_APRS_RX) {
+ 			return;
+ 		}
++		if (hold) {
++			ui_push(SCR_APRS_FREQ, 0);	// type a frequency of your own
++			return;
++		}
+ 		c.region = (uint8_t)((c.region + 1u) % APRS_REGION_COUNT);
+ 		if (c.region == APRS_REGION_CUSTOM && c.freq_hz == 0) {
+-			c.region = (uint8_t)((c.region + 1u) % APRS_REGION_COUNT);	// skip unset Custom
++			c.region = (uint8_t)((c.region + 1u) % APRS_REGION_COUNT);	// skip unset Custom (hold OK sets it)
+ 		}
+ 		break;
+ 	case AP_POWER:
+@@ -323,6 +327,109 @@ const ui_scr_def_t ui_aprs_screen = {
+ 	.count = aprs_count, .item = aprs_item, .select = aprs_select, .body = aprs_body,
+ };
+ 
++// ======================= APRS > Frequency, typed (hold OK on the row) =======================
++// The frequency APRS sends and listens on when it isn't one of the regions': typed in MHz as on Home's VFO
++// ("144390" is 144.390 MHz), OK sets it and makes the region Custom; Back takes a digit back, then leaves unchanged
++
++static char af_digits[UI_ENTRY_MAX + 1];
++static uint8_t af_len;
++
++static void af_enter(void)
++{
++	af_len = 0;
++	af_digits[0] = 0;
++}
++
++static uint16_t af_count(void) { return 1; }
++
++static void af_item(uint16_t i, ui_item_t *it)
++{
++	(void)i;
++	str_copy(it->label, sizeof it->label, TR(APRS_LABEL_FREQUENCY, "Frequency"));
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	if (af_len == 0) {
++		aprs_cfg_t c;
++		ui_svc_aprs_cfg(&c);
++		if (c.freq_hz != 0) {
++			sb_freq(&b, c.freq_hz);	// what is set now; the first digit starts over
++			return;
++		}
++	}
++	uint8_t mhz = af_len == UI_ENTRY_MAX ? UI_ENTRY_GHZ_MHZ : UI_ENTRY_MHZ;
++	for (uint8_t k = 0; k < af_len; k++) {
++		if (k == mhz)
++			sb_chr(&b, '.');
++		sb_chr(&b, af_digits[k]);
++	}
++	sb_chr(&b, '_');
++}
++
++static void af_set(void)
++{
++	aprs_cfg_t c;
++	ui_svc_aprs_cfg(&c);
++	uint32_t hz;
++	if (af_len == 0) {
++		if (c.freq_hz == 0) {
++			ui_toast(TR(FREQ_TOAST_TYPE_MHZ_DIGITS, "Type at least the MHz digits"));
++			return;
++		}
++		hz = c.freq_hz;		// OK alone: back to the frequency typed before
++	} else {
++		hz = ui_freq_entry_hz(af_digits, af_len);
++		if (hz == 0)
++			return;		// it said why
++	}
++	if (rf_send() && !board_in_band(hz, true)) {
++		ui_toast(TR(APRS_TOAST_FREQ_NO_TX, "Can't transmit there"));
++		return;
++	}
++	c.region = APRS_REGION_CUSTOM;
++	c.freq_hz = hz;
++	ui_svc_aprs_set_cfg(&c);
++	static char toast[32];
++	sbuf_t b;
++	sb_init(&b, toast, sizeof toast);
++	sb_str(&b, TR(APRS_TOAST_FREQ_SET, "APRS on "));
++	sb_freq(&b, hz);
++	ui_toast(toast);
++	ui_pop();
++}
++
++static bool af_key(const input_event_t *ev)
++{
++	if (ev->gesture != GESTURE_PRESS)
++		return false;
++	if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9) {
++		(void)ui_freq_entry_digit(af_digits, &af_len, (char)('0' + (ev->action - ACT_DIGIT_0)));
++		ui_dirty();
++		return true;
++	}
++	if (ev->action == ACT_BACK && af_len > 0) {
++		af_digits[--af_len] = 0;	// takes the last digit back
++		ui_dirty();
++		return true;
++	}
++	if (ev->action == ACT_SELECT) {
++		af_set();
++		ui_dirty();
++		return true;
++	}
++	return false;
++}
++
++static const char *af_body(void)
++{
++	return TR(APRS_BODY_FREQ, "Type the frequency APRS sends and listens on, in MHz");
++}
++
++const ui_scr_def_t ui_aprs_freq_screen = {
++	.name = "aprs_freq", .flags = SF_LIST | SF_FIELD, .prefix = TRN(APRS_TITLE_FREQ, "APRS frequency"),
++	.hint = TRN(APRS_HINT_FREQ, "0-9 type  OK set  Back"), .count = af_count, .item = af_item, .body = af_body,
++	.key = af_key, .enter = af_enter,
++};
++
+ // Full bytes are copied once; a new packet never changes the rows being inspected.
+ #if CONFIG_APRS_RX
+ static uint8_t frame_bytes[AX25_FRAME_MAX];
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 8b69d40..fecd84b 100644
+index 8b69d40..956cbfc 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -118,6 +118,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
+@@ -69,6 +69,7 @@ extern const ui_scr_def_t ui_find_screen;
+ extern const ui_scr_def_t ui_dmr_dial_screen;
+ #endif
+ extern const ui_scr_def_t ui_aprs_screen, ui_aprs_heard_screen, ui_aprs_station_screen;	// ui_aprs.c
++extern const ui_scr_def_t ui_aprs_freq_screen;
+ #if CONFIG_APRS_RX
+ extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen, ui_aprs_sonde_screen;
+ #endif
+@@ -118,6 +119,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
  	uint8_t e = hub_entry(i);
  	str_copy(it->label, sizeof it->label, tr(names[e]));
  	item_num(it, e);
@@ -73,7 +210,7 @@ index 8b69d40..fecd84b 100644
  	sbuf_t b;
  	sb_init(&b, it->value, sizeof it->value);
  	if (e == HUB_MESSAGES && ui_st.unread) {
-@@ -8490,9 +8491,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -8490,9 +8492,9 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
@@ -86,7 +223,7 @@ index 8b69d40..fecd84b 100644
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT };
  static const tr_id_t n_theme[] = {
-@@ -8503,6 +8504,15 @@ static const tr_id_t n_theme[] = {
+@@ -8503,6 +8505,15 @@ static const tr_id_t n_theme[] = {
  #endif
  	TRN(SET_VALUE_THEME_LIGHT, "Light"),
  	TRN(SET_VALUE_THEME_HIGH_CONTRAST, "High contrast"), TRN(SET_VALUE_THEME_NIGHT, "Night (red)") };
@@ -102,7 +239,7 @@ index 8b69d40..fecd84b 100644
  static const int16_t v_accent[] = { UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL,
  				     UI_ACCENT_BLUE, UI_ACCENT_PURPLE, UI_ACCENT_PINK };
  static const tr_id_t n_accent[] = { TRN(VALUE_DEFAULT, "Default"), TRN(SET_VALUE_ACCENT_RED, "Red"),
-@@ -8796,6 +8806,8 @@ static const set_item_t s_display[] = {
+@@ -8796,6 +8807,8 @@ static const set_item_t s_display[] = {
  	TOGGLE(TRN(SET_LABEL_HOME_ZONE, "Zone name on Home"), "display current zone name", UI_SET_HOME_ZONE),
  #if CONFIG_UI_COLOR
  	LIST(TRN(SET_LABEL_HOME_TEXT_COLOR, "Home text color"), "home foreground", UI_SET_HOME_TEXT_COLOR, v_accent, n_accent),
@@ -111,7 +248,7 @@ index 8b69d40..fecd84b 100644
  #endif
  #if CONFIG_DUAL_WATCH
  	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
-@@ -9205,6 +9217,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+@@ -9205,6 +9218,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
  		break;
  	case ST_LIST:
  #if CONFIG_UI_KAWAII
@@ -122,7 +259,7 @@ index 8b69d40..fecd84b 100644
  		if (s->id == UI_SET_THEME && v == 0 && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != 0) {
  			sb_str(&b, TR(SET_VALUE_THEME_DARK, "Dark"));
  			break;
-@@ -9305,12 +9321,20 @@ static const char *set_why_not(const set_item_t *s)
+@@ -9305,12 +9322,20 @@ static const char *set_why_not(const set_item_t *s)
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_HOME_TEXT_COLOR:
@@ -144,6 +281,27 @@ index 8b69d40..fecd84b 100644
  		return NULL;
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
+@@ -10297,7 +10322,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ 	[SCR_REF_TRIM] = &trim_screen,
+ #endif
+ #if CONFIG_APRS_AFSK
+-	[SCR_APRS_TO] = &aprs_to_screen,
++	[SCR_APRS_TO] = &aprs_to_screen, [SCR_APRS_FREQ] = &ui_aprs_freq_screen,
+ #endif
+ #if CONFIG_DMR_SMS || CONFIG_APRS_AFSK
+ 	[SCR_MESSAGE_TEXT] = &message_text_screen,
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index af5825d..f02c5a7 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -72,6 +72,7 @@ typedef enum {
+ #if CONFIG_YSF
+ 	SCR_YSF_WX,
+ #endif
++	SCR_APRS_FREQ,			// APRS > Frequency typed in (hold OK on the row)
+ 	SCR_COUNT
+ } ui_scr_t;
+ 
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
 index ad3742d..f9000ec 100644
 --- a/core/ui/ui_screens.c
@@ -1089,10 +1247,33 @@ index 07db24e..fda03c9 100644
  	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
  	ui_svc_setting_set(UI_SET_TOT_S, 180);
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 0c877fc..5760733 100644
+index 0c877fc..813391a 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -2376,6 +2376,13 @@ static void home_name_layout_checks(void)
+@@ -2303,6 +2303,22 @@ static void home_options_checks(void)
+ }
+ 
+ #if CONFIG_SCAN
++#if CONFIG_APRS
++// APRS > Frequency: hold OK types a frequency of your own (the Custom region); Back leaves it unchanged
++static void aprs_custom_freq_checks(void)
++{
++	char err[240];
++	sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++	if (!sim_run("ok 6 8 down down expect:focus=Frequency long:ok expect:shows=APRS_frequency 1 4 4 1 back 8 "
++		     "expect:shows=144.8 ok expect:shows=144.800 expect:focus=Frequency "
++		     "long:ok back expect:shows=144.800 long:ok 1 4 4 3 9 ok expect:shows=144.390",
++		     err, sizeof err)) {
++		printf("FAIL APRS custom frequency: %s\n", err);
++		fails++;
++	}
++}
++#endif
++
+ static void scan_channel_number_checks(void)
+ {
+ 	static const struct { const char *geom; unsigned style; bool pink; } cases[] = {
+@@ -2376,6 +2392,13 @@ static void home_name_layout_checks(void)
  	static const char frequency[] = "453.625";
  	char error[256], issues[1][160];
  	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
@@ -1106,7 +1287,7 @@ index 0c877fc..5760733 100644
  	int name = sim_text_height(channel), freq = sim_text_height(frequency);
  	if (name == 0 || freq <= name ||
  	    !sim_run("ok 7 2 down down down down down down down down down expect:shows=Large_channel_name ok long:back wait:2000",
-@@ -2408,7 +2415,7 @@ static void centered_home_checks(void)
+@@ -2408,7 +2431,7 @@ static void centered_home_checks(void)
  		char err[240] = "", issues[1][160];
  		sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
  		int old_height = ui_layout.strip_h;
@@ -1115,7 +1296,17 @@ index 0c877fc..5760733 100644
  			     "expect:shows=Centered_Home long:back wait:2000 expect:shows=Local_repeaters "
  			     "expect:centered=COUNTY_DMR expect:centered=TG_3100_USA", err, sizeof err) ||
  		    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_CENTERED || ui_layout.strip_h <= old_height ||
-@@ -2525,8 +2532,22 @@ int main(void)
+@@ -2517,6 +2540,9 @@ int main(void)
+ #endif
+ 	if (check_name_is_id() != 0)
+ 		return 1;
++#if CONFIG_APRS
++	aprs_custom_freq_checks();
++#endif
+ #if CONFIG_SCAN
+ 	scan_channel_number_checks();
+ #endif
+@@ -2525,8 +2551,22 @@ int main(void)
  	centered_home_checks();
  	{
  		char err[256];
