@@ -1,3 +1,17 @@
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 6bd39c9..595c03d 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -2883,6 +2883,9 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ #endif
+ 	ui_svc_poll();
+ 	ui_svc_keys_poll();
++#if CONFIG_SIG_TONES
++	ui_svc_sig_poll();
++#endif
+ #if CONFIG_ZONE_EDIT
+ 	ui_svc_zone_poll();
+ #endif
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 index 956cbfc..763af19 100644
 --- a/core/ui/ui_menus.c
@@ -319,7 +333,7 @@ index f02c5a7..711b0a6 100644
  	SCR_DMR_DIAL,
  #if CONFIG_STARTUP_PIN
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index d8bed4b..b404f48 100644
+index d8bed4b..5674aa7 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
 @@ -508,8 +508,26 @@ typedef enum {
@@ -349,8 +363,17 @@ index d8bed4b..b404f48 100644
  
  // UI_SET_CLASSIC_STYLE values. WTDW (West Tennessee Digital Wireless) is the default: settings_t.classic_style 0
  // stores it and 3 stores Pink (ui_svc_storage.c), so a radio without the setting saved starts in WTDW
+@@ -593,6 +611,8 @@ void ui_svc_poll(void);
+ // Every UI pass: the side key assignment follows a codeplug a CPS wrote, and a change made in Settings goes to the
+ // codeplug (CONFIG_KEY_ASSIGN)
+ void ui_svc_keys_poll(void);
++// Settings > Signaling tones: take the tone records again when the settings area changed (CONFIG_SIG_TONES)
++void ui_svc_sig_poll(void);
+ // A home key's event (ACT_HOME_KEY_n, board.home_keys): the action it does now, its function on Home (home true) or
+ // the key's own action elsewhere; ACT_NONE for nothing. Any other action comes back as it is (CONFIG_KEY_ASSIGN)
+ uint8_t ui_svc_home_key(uint8_t action, uint8_t gesture, bool home);
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index af5c096..f7f8f5b 100644
+index af5c096..e78c30a 100644
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
 @@ -25,6 +25,7 @@
@@ -395,15 +418,16 @@ index af5c096..f7f8f5b 100644
  #endif
  	default:
  		return ui_svc_ram_set(id, value);
-@@ -1088,6 +1102,107 @@ bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save)
+@@ -1088,6 +1102,112 @@ bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save)
  }
  #endif
  
 +#if CONFIG_SIG_TONES
 +// Signaling tones (Settings > Signaling tones): each event's record is a key of the settings area
 +// (CODEPLUG_KEY_SIG_BEGIN + sig_event_t, sigtone.h SIG_REC_LEN). The radio core reloads them whenever
-+// codeplug_kv_serial() moves on, so writing the record is all a change needs. The UI reads them through a copy taken
-+// again only when the area changed: the step editor asks for each row on every draw, and a key read checks the area
++// codeplug_kv_serial() moves on, so writing the record is all a change needs. The UI reads a copy that
++// ui_svc_sig_poll takes again when the area changed (a menu write, a CPS write): ui_svc_setting_get is on the UI and
++// crash paths' deepest calls, so it never reads the flash itself
 +
 +static sig_rec_t sig_cache[SIG_EV_COUNT];
 +static uint8_t sig_cache_serial;
@@ -411,18 +435,22 @@ index af5c096..f7f8f5b 100644
 +static uint8_t sig_pending[SIG_REC_LEN];	// the record the job writes
 +static uint8_t sig_pending_ev;
 +
++void ui_svc_sig_poll(void)
++{
++	if (sig_cache_ok && sig_cache_serial == codeplug_kv_serial())
++		return;
++	uint8_t v[SIG_REC_LEN];
++	sig_cache_serial = codeplug_kv_serial();
++	for (unsigned e = 0; e < SIG_EV_COUNT; e++) {
++		int n = codeplug_kv_get((uint16_t)(CODEPLUG_KEY_SIG_BEGIN + e), v, sizeof v);
++		if (n < 0 || !sig_rec_decode(v, n, (sig_event_t)e, &sig_cache[e]))
++			memset(&sig_cache[e], 0, sizeof sig_cache[e]);	// absent or unreadable: the radio's defaults
++	}
++	sig_cache_ok = true;
++}
++
 +static const sig_rec_t *sig_read(sig_event_t ev)
 +{
-+	if (!sig_cache_ok || sig_cache_serial != codeplug_kv_serial()) {
-+		uint8_t v[SIG_REC_LEN];
-+		sig_cache_serial = codeplug_kv_serial();
-+		for (unsigned e = 0; e < SIG_EV_COUNT; e++) {
-+			int n = codeplug_kv_get((uint16_t)(CODEPLUG_KEY_SIG_BEGIN + e), v, sizeof v);
-+			if (n < 0 || !sig_rec_decode(v, n, (sig_event_t)e, &sig_cache[e]))
-+				memset(&sig_cache[e], 0, sizeof sig_cache[e]);	// absent or unreadable: the radio's defaults
-+		}
-+		sig_cache_ok = true;
-+	}
 +	return &sig_cache[ev];
 +}
 +
@@ -503,28 +531,43 @@ index af5c096..f7f8f5b 100644
  #if CONFIG_DMR
  // The radio's own DMR ID, written into the codeplug (Settings > My radio): the radio core takes it when
  // codeplug_serial() changes, and a CPS read shows it
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 9f69e24..77e38c4 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -110,6 +110,7 @@ WEAK void ui_svc_dtmf_block(bool blocked) { (void)blocked; }
+ WEAK void ui_svc_volume_hold(bool hold) { (void)hold; }
+ WEAK void ui_svc_poll(void) { }
+ WEAK void ui_svc_keys_poll(void) { }
++WEAK void ui_svc_sig_poll(void) { }
+ // Without key assignment no home key sends ACT_HOME_KEY_n: every action is the key map's
+ WEAK uint8_t ui_svc_home_key(uint8_t action, uint8_t gesture, bool home) { (void)gesture; (void)home; return action; }
+ WEAK bool ui_svc_key_offered(uint8_t id, int32_t value) { (void)id; (void)value; return false; }
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index d09f546..b791991 100644
+index d09f546..1ec6485 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -5125,6 +5125,32 @@ static void test_ui_glue(void)
+@@ -5125,6 +5125,36 @@ static void test_ui_glue(void)
  	run(20);
  	CHECK(sm.signaling[SIG_EV_BEGIN].dmr == SIG_OUT_DEFAULT && sm.signaling[SIG_EV_BEGIN].fm == SIG_OUT_DEFAULT &&
  	      sm.signaling[SIG_EV_BEGIN].hz[0] == 0 && sm.signaling[SIG_EV_BEGIN].ms10[0] == 0);
 +	// Settings > Signaling tones: the menu writes the event's record into the settings area, which the radio core
 +	// reloads as the CPS write above (no run here: the later timed checks count on the clock as it is)
 +	sig_rec_t end;
++	ui_svc_sig_poll();
 +	CHECK(ui_svc_setting_get(UI_SET_SIG_DMR + SIG_EV_END) == SIG_OUT_DEFAULT &&
 +	      ui_svc_setting_get(UI_SET_SIG_MS + SIG_STEPS * SIG_EV_END) == 0);
 +	CHECK(ui_svc_setting_set(UI_SET_SIG_STEP, UI_SIG_STEP(SIG_EV_END, 0, 1200u, 100u)) && storage_job_busy());
 +	storage_job_poll();
 +	CHECK(kv_sig_len[SIG_EV_END] == SIG_REC_LEN && sig_rec_decode(kv_sig[SIG_EV_END], SIG_REC_LEN, SIG_EV_END, &end) &&
 +	      end.hz[0] == 1200 && end.ms10[0] == 10 && end.dmr == SIG_OUT_DEFAULT);
++	ui_svc_sig_poll();	// the UI task's tick takes the record back
 +	CHECK(ui_svc_setting_get(UI_SET_SIG_HZ + SIG_STEPS * SIG_EV_END) == 1200 &&
 +	      ui_svc_setting_get(UI_SET_SIG_MS + SIG_STEPS * SIG_EV_END) == 100);
 +	// The second step and the output keep the first step
 +	CHECK(ui_svc_setting_set(UI_SET_SIG_STEP, UI_SIG_STEP(SIG_EV_END, 1, 900u, 100u)));
 +	storage_job_poll();
++	ui_svc_sig_poll();
 +	CHECK(ui_svc_setting_set(UI_SET_SIG_DMR + SIG_EV_END, SIG_OUT_BOTH));
 +	storage_job_poll();
 +	CHECK(sig_rec_decode(kv_sig[SIG_EV_END], SIG_REC_LEN, SIG_EV_END, &end) && end.dmr == SIG_OUT_BOTH &&
@@ -532,9 +575,10 @@ index d09f546..b791991 100644
 +	// What the record can't hold is refused: no air copy for idle, a frequency off the 10 Hz grid
 +	CHECK(!ui_svc_setting_set(UI_SET_SIG_DMR + SIG_EV_IDLE, SIG_OUT_AIR));
 +	CHECK(!ui_svc_setting_set(UI_SET_SIG_STEP, UI_SIG_STEP(SIG_EV_BEGIN, 0, 1575u, 40u)));
-+	// A CPS change is seen at once
++	// A CPS change is seen at the next tick
 +	kv_sig_len[SIG_EV_END] = -1;
 +	kv_serial++;
++	ui_svc_sig_poll();
 +	CHECK(ui_svc_setting_get(UI_SET_SIG_DMR + SIG_EV_END) == SIG_OUT_DEFAULT &&
 +	      ui_svc_setting_get(UI_SET_SIG_HZ + SIG_STEPS * SIG_EV_END) == 0);
  	// Settings > Sound tones. The four keyed ones (docs/spec/codeplug-settings.md 5.2): on while absent; a set writes
