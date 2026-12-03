@@ -1,0 +1,571 @@
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 956cbfc..763af19 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -33,6 +33,7 @@
+ #include "config.h"
+ #include "hal_time.h"
+ #include "radio/tones.h"
++#include "radio/sigtone.h"
+ #include "radio/mic_gain.h"
+ #include "radio/ref_trim.h"
+ #include "radio/radio_am.h"
+@@ -8453,7 +8454,8 @@ static const ui_scr_def_t tone_scan_screen = {
+ 
+ typedef enum { ST_TOGGLE, ST_LIST, ST_NUMBER, ST_ACTION } set_type_t;
+ enum { SA_DIAG, SA_FIRMWARE, SA_CODEPLUG, SA_RESET, SA_MY_RADIO, SA_CRASH, SA_LANGUAGE, SA_HARDWARE, SA_FIXED_POS, SA_DATA_SERVICES,
+-       SA_BL_TEST, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE };
++       SA_BL_TEST, SA_PIN_CHANGE, SA_PIN_REMOVE, SA_PIN_CPS_SETUP, SA_PIN_CPS_ACCESS, SA_READ_PIN_SET, SA_READ_PIN_REMOVE, SA_SAVE_GPS_POS, SA_DSTAR_MESSAGE,
++       SA_SIG_BEGIN, SA_SIG_END, SA_SIG_IDLE };	// signaling tone steps, by sig_event_t
+ 
+ typedef struct {
+ 	tr_id_t name;			// TRN; TR_NONE for a key's row (set_name)
+@@ -8772,6 +8774,35 @@ static const set_item_t s_sound[] = {
+ 	     v_digital_rx_level, n_digital_rx_level),
+ #endif
+ };
++#if CONFIG_SIG_TONES
++// Signaling tones (core/radio/sigtone.h): where each sounds (sig_out_t). The reception's end has no on air copy:
++// nothing is sent then
++static const int16_t v_sigout[] = { 0, 1, 2, 3, 4 };
++static const tr_id_t n_sigout[] = { TRN(VALUE_DEFAULT, "Default"), TRN(VALUE_OFF, "Off"), TRN(SIG_VALUE_SPEAKER, "Speaker"),
++	TRN(SIG_VALUE_ON_AIR, "On air"), TRN(SIG_VALUE_SPEAKER_AIR, "Speaker + air") };
++static const int16_t v_sigout_local[] = { 0, 1, 2 };
++static const tr_id_t n_sigout_local[] = { TRN(VALUE_DEFAULT, "Default"), TRN(VALUE_OFF, "Off"), TRN(SIG_VALUE_SPEAKER, "Speaker") };
++// Settings > Signaling tones: where each event sounds, then a row per event that opens its chain's steps (SCR_SIG_CHAIN:
++// a step is a frequency and a length; a step of 0 ms ends the chain and no step is the event's standard sound)
++static const set_item_t s_sigtones[] = {
++#if CONFIG_DMR
++	LIST(TRN(SIG_ROW_DMR_START_TONE, "DMR start tone"), "talk permit key up signaling", UI_SET_SIG_DMR + SIG_EV_BEGIN, v_sigout, n_sigout),
++	LIST(TRN(SIG_ROW_DMR_END_TONE, "DMR end tone"), "roger signaling", UI_SET_SIG_DMR + SIG_EV_END, v_sigout, n_sigout),
++	LIST(TRN(SIG_ROW_DMR_IDLE_TONE, "DMR idle tone"), "call end channel free signaling", UI_SET_SIG_DMR + SIG_EV_IDLE, v_sigout_local, n_sigout_local),
++#endif
++#if CONFIG_FM_TX_TONES
++	LIST(TRN(SIG_ROW_FM_START_TONE, "FM start tone"), "key up signaling", UI_SET_SIG_FM + SIG_EV_BEGIN, v_sigout, n_sigout),
++	LIST(TRN(SIG_ROW_FM_END_TONE, "FM end tone"), "roger signaling", UI_SET_SIG_FM + SIG_EV_END, v_sigout, n_sigout),
++#else
++	LIST(TRN(SIG_ROW_FM_START_TONE, "FM start tone"), "key up signaling", UI_SET_SIG_FM + SIG_EV_BEGIN, v_sigout_local, n_sigout_local),
++	LIST(TRN(SIG_ROW_FM_END_TONE, "FM end tone"), "roger signaling", UI_SET_SIG_FM + SIG_EV_END, v_sigout_local, n_sigout_local),
++#endif
++	LIST(TRN(SIG_ROW_FM_IDLE_TONE, "FM idle tone"), "channel free signaling", UI_SET_SIG_FM + SIG_EV_IDLE, v_sigout_local, n_sigout_local),
++	ACTION(TRN(SIG_ROW_START_STEPS, "Start steps"), "signaling chain frequency length pitch key up", SA_SIG_BEGIN),
++	ACTION(TRN(SIG_ROW_END_STEPS, "End steps"), "signaling chain frequency length pitch roger", SA_SIG_END),
++	ACTION(TRN(SIG_ROW_IDLE_STEPS, "Idle steps"), "signaling chain frequency length pitch channel free", SA_SIG_IDLE),
++};
++#endif
+ static const int16_t v_led_mode[] = { RADIO_LED_NORMAL,
+ #if CONFIG_SCAN
+ 	RADIO_LED_SCAN_AMBER,
+@@ -9040,6 +9071,10 @@ static const set_group_t groups[] = {
+ 	GROUP_T(TRN(SET_ROW_POWER_SAVING, "Power saving"), TRN(SET_TITLE_POWER_SAVING, "Power Saving"), s_power),
+ 	GROUP(TRN(SET_ROW_KEYS, "Keys"), s_keys), GROUP(TRN(WORD_KEY_LOCK, "Key lock"), s_lock),
+ 	GROUP_T(TRN(SET_ROW_MY_RADIO, "My radio"), TRN(SET_TITLE_MY_RADIO, "My Radio"), s_my_radio),
++#if CONFIG_SIG_TONES
++	GROUP_T(TRN(SET_ROW_SIGNALING_TONES, "Signaling tones"), TRN(SET_TITLE_SIGNALING_TONES, "Signaling Tones"),
++		s_sigtones),
++#endif
+ 		GROUP(TRN(SET_ROW_ADVANCED, "Advanced"), s_advanced),
+ 	GROUP(TRN(TOOLS_ROW_ZONE_SCAN_SPEED, "Zone scan speed"), s_zone_scan),
+ };
+@@ -9173,6 +9208,207 @@ static const ui_scr_def_t settings_screen = {
+ 	.count = settings_count, .item = settings_item, .select = settings_select,
+ };
+ 
++#if CONFIG_SIG_TONES
++// ======================= Signaling tone steps (Settings > Signaling tones) =======================
++// One event's ten steps (the frame's arg is the sig_event_t). OK on a step opens its frequency: digits type it, Up /
++// Down / the knob step it by 10, OK takes it and opens the length, OK again saves both. BACK leaves the step as it was.
++// A step of length 0 ends the chain (the ones after it are not played), and a chain with no step is the event's
++// standard sound. A step that was off starts at 40 ms
++
++static uint8_t sc_row = SIG_STEPS;	// the step being edited (SIG_STEPS: none)
++static uint8_t sc_phase;		// 0: its frequency, 1: its length
++static int32_t sc_hz;			// the frequency taken, while the length is edited
++static int32_t sc_val;			// the value being edited
++static bool sc_typed;			// digits were typed: the next one appends
++static char sc_text[32];
++
++static uint8_t sc_event(void)
++{
++	return ui_frame()->arg < SIG_EV_COUNT ? (uint8_t)ui_frame()->arg : 0;
++}
++
++static int32_t sc_get(uint8_t ev, uint8_t k, bool ms)
++{
++	return ui_svc_setting_get((uint8_t)((ms ? UI_SET_SIG_MS : UI_SET_SIG_HZ) + SIG_STEPS * ev + k));
++}
++
++// How many steps the event's chain has (0: the standard sound)
++static uint8_t sc_steps(uint8_t ev)
++{
++	uint8_t n = 0;
++	while (n < SIG_STEPS && sc_get(ev, n, true) != 0)
++		n++;
++	return n;
++}
++
++static uint16_t sc_count(void) { return SIG_STEPS; }
++
++static void sc_item(uint16_t i, ui_item_t *it)
++{
++	sbuf_t b;
++	uint8_t ev = sc_event();
++	sb_init(&b, it->label, sizeof it->label);
++	sb_str(&b, TR(HOME_LABEL_STEP, "Step "));
++	sb_u32(&b, i + 1u, 1);
++	sb_init(&b, it->value, sizeof it->value);
++	int32_t hz = sc_get(ev, (uint8_t)i, false), ms = sc_get(ev, (uint8_t)i, true);
++	if (sc_row == i) {
++		it->flags |= UI_ITEM_EDIT;
++		sb_i32(&b, sc_phase == 0 ? sc_val : hz);
++		sb_str(&b, " Hz");
++		if (sc_phase != 0) {
++			sb_str(&b, "  ");
++			sb_i32(&b, sc_val);
++			sb_str(&b, " ms");
++		}
++		return;
++	}
++	if (ms == 0) {
++		sb_chr(&b, '-');
++		return;
++	}
++	sb_i32(&b, hz);
++	sb_str(&b, " Hz  ");
++	sb_i32(&b, ms);
++	sb_str(&b, " ms");
++}
++
++static const char *sc_body(void)
++{
++	sbuf_t b;
++	uint8_t ev = sc_event();
++	int32_t total = 0;
++	for (uint8_t k = 0; k < SIG_STEPS && sc_get(ev, k, true) != 0; k++)
++		total += sc_get(ev, k, true);
++	sb_init(&b, sc_text, sizeof sc_text);
++	sb_str(&b, total == 0 ? TR(SIG_VALUE_STANDARD_SOUND, "Standard sound") : TR(SIG_LABEL_LENGTH, "Length: "));
++	if (total != 0) {
++		sb_i32(&b, total);
++		sb_str(&b, " / ");
++		sb_u32(&b, SIG_MAX_MS, 1);
++		sb_str(&b, " ms");
++	}
++	return sc_text;
++}
++
++static const char *sc_title(void)
++{
++	static const tr_id_t names[SIG_EV_COUNT] = { TRN(SIG_TITLE_START_TONE, "Start Tone"), TRN(SIG_TITLE_END_TONE, "End Tone"), TRN(SIG_TITLE_IDLE_TONE, "Idle Tone") };
++	return tr(names[sc_event()]);
++}
++
++static void sc_begin(uint16_t row)
++{
++	sc_row = (uint8_t)row;
++	sc_phase = 0;
++	sc_typed = false;
++	sc_val = sc_get(sc_event(), (uint8_t)row, false);
++}
++
++static void sc_store(uint8_t id, int32_t v)
++{
++	if (ui_svc_setting_set(id, v))
++		ui_svc_apply(id, v);
++	else
++		ui_toast(TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
++}
++
++static void sc_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (i >= SIG_STEPS)
++		return;
++	if (sc_row != i) {
++		sc_begin(i);
++		return;
++	}
++	int32_t hi = sc_phase == 0 ? (int32_t)SIG_HZ_MAX : (int32_t)SIG_MAX_MS;
++	if (sc_val < 0 || sc_val > hi || sc_val % (int32_t)SIG_MS_UNIT != 0) {
++		// A value off the steps or out of the range: say what fits instead of guessing
++		static char msg[40];
++		sbuf_t b;
++		sb_init(&b, msg, sizeof msg);
++		sb_str(&b, TR(SET_TOAST_NOT_CHANGED, "Not changed: "));
++		sb_i32(&b, 0);
++		sb_str(&b, TR(SET_TOAST_RANGE_TO, " to "));
++		sb_i32(&b, hi);
++		sb_str(&b, TR(SET_TOAST_STEPS_OF, ", steps of "));
++		sb_u32(&b, SIG_MS_UNIT, 1);
++		ui_toast(msg);
++		sc_row = SIG_STEPS;
++		return;
++	}
++	uint8_t ev = sc_event();
++	if (sc_phase == 0) {
++		sc_hz = sc_val;
++		sc_phase = 1;
++		sc_typed = false;
++		sc_val = sc_get(ev, (uint8_t)i, true);
++		if (sc_val == 0)
++			sc_val = 40;
++		return;
++	}
++	sc_store(UI_SET_SIG_STEP, UI_SIG_STEP(ev, i, (uint32_t)sc_hz, (uint32_t)sc_val));	// one write of the record
++	sc_row = SIG_STEPS;
++}
++
++static bool sc_key(const input_event_t *ev)
++{
++	bool press = ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_LONG;
++	uint16_t focus = ui_frame()->focus;
++	int32_t hi = sc_phase == 0 ? (int32_t)SIG_HZ_MAX : (int32_t)SIG_MAX_MS;
++	if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9 && press && focus < SIG_STEPS) {
++		if (sc_row != focus)
++			sc_begin(focus);
++		int32_t d = ev->action - ACT_DIGIT_0;
++		int32_t v = sc_typed ? sc_val * 10 + d : d;
++		sc_val = v > hi ? d : v;	// too big: starts over with this digit, as the other number editors
++		sc_typed = true;
++		ui_dirty();
++		return true;
++	}
++	if (sc_row == SIG_STEPS)
++		return false;
++	int dir = ev->action == ACT_NAV_UP ? 1 : ev->action == ACT_NAV_DOWN ? -1 :
++		ev->action == ACT_ENC_STEP ? (ev->value > 0 ? 1 : -1) : 0;
++	if (dir != 0 && ev->gesture != GESTURE_UP) {
++		int32_t v = sc_val + dir * (int32_t)SIG_MS_UNIT;
++		sc_val = v < 0 ? 0 : v > hi ? hi : v;
++		sc_typed = false;
++		ui_dirty();
++		return true;
++	}
++	if (ev->action == ACT_BACK && ev->gesture == GESTURE_PRESS) {
++		sc_row = SIG_STEPS;
++		ui_dirty();
++		return true;
++	}
++	return false;
++}
++
++static void sc_enter(void) { sc_row = SIG_STEPS; }
++
++static const ui_scr_def_t sc_screen = {
++	.name = "sig-chain", .flags = SF_LIST, .hint = TRN(SIG_HINT_TYPE_OK_NEXT_BACK, "0-9 type  OK next  Back"),
++	.count = sc_count, .item = sc_item, .select = sc_select, .key = sc_key, .enter = sc_enter, .body = sc_body,
++	.title = sc_title,
++};
++
++// The row in Settings > Signaling tones: how many steps the event's chain has
++static void sc_summary(char *out, size_t len, uint8_t ev)
++{
++	sbuf_t b;
++	uint8_t n = sc_steps(ev);
++	sb_init(&b, out, len);
++	if (n == 0) {
++		sb_str(&b, TR(SIG_VALUE_STANDARD, "Standard"));
++		return;
++	}
++	sb_u32(&b, n, 1);
++	sb_str(&b, n == 1 ? TR(SIG_UNIT_STEP, " step") : TR(SIG_UNIT_STEPS, " steps"));
++}
++#endif
++
+ // A group: each row shows its value; toggles and lists change on OK, numbers open an inline editor
+ 
+ static bool set_editing;
+@@ -9401,6 +9637,10 @@ static void group_item(uint16_t i, ui_item_t *it)
+ 		set_value_text(s, edit ? set_value : ui_svc_setting_get(s->id), it->value, sizeof it->value);
+ 	else if (s->id == SA_LANGUAGE)
+ 		str_copy(it->value, sizeof it->value, lang_name(lang_current()));
++#if CONFIG_SIG_TONES
++	else if (s->id >= SA_SIG_BEGIN && s->id <= SA_SIG_IDLE)
++		sc_summary(it->value, sizeof it->value, (uint8_t)(s->id - SA_SIG_BEGIN));
++#endif
+ 	if (s->id == UI_SET_PRIVACY_KEY && s->type == ST_NUMBER && !edit && ui_svc_setting_get(UI_SET_PRIVACY_TYPE) == 0)
+ 		strcpy(it->value, "-");
+ 	if (s->id == UI_SET_MIC_GAIN && !edit && mic_agc_on())
+@@ -9496,6 +9736,9 @@ static void group_select(uint16_t i, bool hold)
+ #endif
+ 		case SA_RESET: ui_push(SCR_CONFIRM, 0); break;
+ 		case SA_LANGUAGE: ui_push(SCR_LANGUAGE, 0); break;
++#if CONFIG_SIG_TONES
++		case SA_SIG_BEGIN ... SA_SIG_IDLE: ui_push(SCR_SIG_CHAIN, (uint16_t)(s->id - SA_SIG_BEGIN)); break;
++#endif
+ #if DATA_IDS
+ 		case SA_DATA_SERVICES: ui_push(SCR_DATA_SERVICES, 0); break;
+ #if CONFIG_BACKLIGHT_TEST
+@@ -10318,6 +10561,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_BACKLIGHT_TEST
+ 	[SCR_BL_TEST] = &bl_test_screen,
+ #endif
++#if CONFIG_UI_SETTINGS && CONFIG_SIG_TONES
++	[SCR_SIG_CHAIN] = &sc_screen,
++#endif
+ #if CONFIG_REF_TRIM
+ 	[SCR_REF_TRIM] = &trim_screen,
+ #endif
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index f02c5a7..711b0a6 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -48,6 +48,7 @@ typedef enum {
+ #if CONFIG_BACKLIGHT_TEST
+ 	SCR_BL_TEST,			// Settings > Advanced > Backlight tests
+ #endif
++	SCR_SIG_CHAIN,			// Settings > Signaling tones: one event's ten steps (arg = sig_event_t)
+ 	SCR_SPLASH_PREVIEW,
+ 	SCR_DMR_DIAL,
+ #if CONFIG_STARTUP_PIN
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index d8bed4b..b404f48 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -508,8 +508,26 @@ typedef enum {
+ 	// Settings > Display, color screens: the screen's background and text colors over the theme's own (UI_COLOR_*,
+ 	// 0 = the theme's); settings_t.ui_bg_color / ui_fg_color
+ 	UI_SET_BG_COLOR, UI_SET_TEXT_COLOR,
++	// Signaling tones (Settings > Signaling tones, CONFIG_SIG_TONES; core/radio/sigtone.h): per event (start of a
++	// transmission, its end, a reception's end) where it sounds in DMR and in FM (sig_out_t), then the event's chain of
++	// ten steps, a frequency in Hz and a length in ms (0 ends it). Kept as the settings area's records
++	// CODEPLUG_KEY_SIG_BEGIN.. (the radio core reloads them when codeplug_kv_serial() moves on). Each group is the
++	// events in order: UI_SET_SIG_DMR + sig_event_t, UI_SET_SIG_HZ + 10 * event + step
++	UI_SET_SIG_DMR, UI_SET_SIG_DMR_LAST = UI_SET_SIG_DMR + 2,
++	UI_SET_SIG_FM, UI_SET_SIG_FM_LAST = UI_SET_SIG_FM + 2,
++	UI_SET_SIG_HZ, UI_SET_SIG_HZ_LAST = UI_SET_SIG_HZ + 29,
++	UI_SET_SIG_MS, UI_SET_SIG_MS_LAST = UI_SET_SIG_MS + 29,
++	// One step of a chain, set whole (its frequency and length in one write of the settings area): the value is
++	// UI_SIG_STEP(event, step, Hz, ms). Write only
++	UI_SET_SIG_STEP,
+ 	UI_SET_COUNT
+ } ui_setting_t;
++_Static_assert(UI_SET_COUNT <= 256, "setting ids are uint8_t");
++
++// The value of UI_SET_SIG_STEP: the frequency in bits 0-11, the length in 10 ms units in 12-18, the step in 19-22, the
++// event in 23-24
++#define UI_SIG_STEP(ev, k, hz, ms)	((int32_t)(((hz) & 0xFFFu) | ((((ms) / 10u) & 0x7Fu) << 12) | (((k) & 15u) << 19) | \
++					 (((ev) & 3u) << 23)))
+ 
+ // UI_SET_CLASSIC_STYLE values. WTDW (West Tennessee Digital Wireless) is the default: settings_t.classic_style 0
+ // stores it and 3 stores Pink (ui_svc_storage.c), so a radio without the setting saved starts in WTDW
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index af5c096..f7f8f5b 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -25,6 +25,7 @@
+ #include "codeplug/codeplug.h"
+ #include "codeplug/codeplug_kv.h"
+ #include "radio/radio_keys.h"
++#include "radio/sigtone.h"
+ #include "dmr/dmr_emergency.h"	// the emergency tone (Settings > Sound); stubs without CONFIG_DMR_EMERGENCY
+ #include "hal_time.h"
+ #include "config.h"
+@@ -156,6 +157,11 @@ static uint16_t data_row_key(uint8_t id)
+ static bool data_id_post(uint16_t key, uint32_t id);	// a job too: the key's write is the housekeeping task's
+ #endif
+ 
++#if CONFIG_SIG_TONES
++static int32_t sig_get(uint8_t id);
++static bool sig_post(uint8_t id, int32_t value);	// a job: the record's write is the housekeeping task's
++#endif
++
+ int32_t ui_svc_setting_get(uint8_t id)
+ {
+ 	radio_settings_t rs;
+@@ -486,6 +492,10 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 		return id == UI_SET_POS_SOURCE ? pc.pref : id == UI_SET_POS_FIXED_LAT ? pc.fix_lat :
+ 		       id == UI_SET_POS_FIXED_LON ? pc.fix_lon : pc.dmr_gps;
+ 	}
++#endif
++#if CONFIG_SIG_TONES
++	case UI_SET_SIG_DMR ... UI_SET_SIG_MS_LAST:
++		return sig_get(id);
+ #endif
+ 	default:
+ 		return ui_svc_ram_get(id);
+@@ -887,6 +897,10 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 		position_set_cfg(&pc, hal_millis());	// in use at once, and saved
+ 		return true;
+ 	}
++#endif
++#if CONFIG_SIG_TONES
++	case UI_SET_SIG_DMR ... UI_SET_SIG_STEP:
++		return sig_post(id, value);
+ #endif
+ 	default:
+ 		return ui_svc_ram_set(id, value);
+@@ -1088,6 +1102,107 @@ bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save)
+ }
+ #endif
+ 
++#if CONFIG_SIG_TONES
++// Signaling tones (Settings > Signaling tones): each event's record is a key of the settings area
++// (CODEPLUG_KEY_SIG_BEGIN + sig_event_t, sigtone.h SIG_REC_LEN). The radio core reloads them whenever
++// codeplug_kv_serial() moves on, so writing the record is all a change needs. The UI reads them through a copy taken
++// again only when the area changed: the step editor asks for each row on every draw, and a key read checks the area
++
++static sig_rec_t sig_cache[SIG_EV_COUNT];
++static uint8_t sig_cache_serial;
++static bool sig_cache_ok;
++static uint8_t sig_pending[SIG_REC_LEN];	// the record the job writes
++static uint8_t sig_pending_ev;
++
++static const sig_rec_t *sig_read(sig_event_t ev)
++{
++	if (!sig_cache_ok || sig_cache_serial != codeplug_kv_serial()) {
++		uint8_t v[SIG_REC_LEN];
++		sig_cache_serial = codeplug_kv_serial();
++		for (unsigned e = 0; e < SIG_EV_COUNT; e++) {
++			int n = codeplug_kv_get((uint16_t)(CODEPLUG_KEY_SIG_BEGIN + e), v, sizeof v);
++			if (n < 0 || !sig_rec_decode(v, n, (sig_event_t)e, &sig_cache[e]))
++				memset(&sig_cache[e], 0, sizeof sig_cache[e]);	// absent or unreadable: the radio's defaults
++		}
++		sig_cache_ok = true;
++	}
++	return &sig_cache[ev];
++}
++
++// The event a setting belongs to, or SIG_EV_COUNT
++static sig_event_t sig_event_of(uint8_t id, int32_t value)
++{
++	unsigned ev = SIG_EV_COUNT;
++	if (id >= UI_SET_SIG_DMR && id <= UI_SET_SIG_DMR_LAST)
++		ev = id - UI_SET_SIG_DMR;
++	else if (id >= UI_SET_SIG_FM && id <= UI_SET_SIG_FM_LAST)
++		ev = id - UI_SET_SIG_FM;
++	else if (id >= UI_SET_SIG_HZ && id <= UI_SET_SIG_HZ_LAST)
++		ev = (id - UI_SET_SIG_HZ) / SIG_STEPS;
++	else if (id >= UI_SET_SIG_MS && id <= UI_SET_SIG_MS_LAST)
++		ev = (id - UI_SET_SIG_MS) / SIG_STEPS;
++	else if (id == UI_SET_SIG_STEP && ((uint32_t)value >> 19 & 15u) < SIG_STEPS)
++		ev = (uint32_t)value >> 23 & 3u;
++	return ev < SIG_EV_COUNT ? (sig_event_t)ev : SIG_EV_COUNT;
++}
++
++static int32_t sig_get(uint8_t id)
++{
++	sig_event_t ev = sig_event_of(id, 0);
++	if (ev == SIG_EV_COUNT)
++		return 0;
++	const sig_rec_t *r = sig_read(ev);
++	if (id <= UI_SET_SIG_DMR_LAST)
++		return r->dmr;
++	if (id <= UI_SET_SIG_FM_LAST)
++		return r->fm;
++	if (id <= UI_SET_SIG_HZ_LAST)
++		return r->hz[(id - UI_SET_SIG_HZ) % SIG_STEPS];
++	return (int32_t)r->ms10[(id - UI_SET_SIG_MS) % SIG_STEPS] * (int32_t)SIG_MS_UNIT;
++}
++
++// The setting's change in its event's record
++static void sig_change(sig_rec_t *r, uint8_t id, int32_t value)
++{
++	uint32_t x = (uint32_t)value;
++	if (id >= UI_SET_SIG_DMR && id <= UI_SET_SIG_DMR_LAST) {
++		r->dmr = (uint8_t)(x > 255u ? 255u : x);
++	} else if (id >= UI_SET_SIG_FM && id <= UI_SET_SIG_FM_LAST) {
++		r->fm = (uint8_t)(x > 255u ? 255u : x);
++	} else if (id >= UI_SET_SIG_HZ && id <= UI_SET_SIG_HZ_LAST) {
++		r->hz[(id - UI_SET_SIG_HZ) % SIG_STEPS] = (uint16_t)(x > 0xFFFFu ? 0xFFFFu : x);
++	} else if (id >= UI_SET_SIG_MS && id <= UI_SET_SIG_MS_LAST) {
++		r->ms10[(id - UI_SET_SIG_MS) % SIG_STEPS] = (uint8_t)(x / SIG_MS_UNIT > 255u ? 255u : x / SIG_MS_UNIT);
++	} else if (id == UI_SET_SIG_STEP) {
++		unsigned k = x >> 19 & 15u;
++		r->hz[k] = (uint16_t)(x & 0xFFFu);
++		r->ms10[k] = (uint8_t)(x >> 12 & 0x7Fu);
++	}
++}
++
++static void sig_job(void *ctx)
++{
++	(void)ctx;
++	if (!codeplug_kv_set((uint16_t)(CODEPLUG_KEY_SIG_BEGIN + sig_pending_ev), sig_pending, SIG_REC_LEN))
++		save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved"));
++}
++
++static bool sig_post(uint8_t id, int32_t value)
++{
++	sig_rec_t r;
++	sig_event_t ev = sig_event_of(id, value);
++	if (ev == SIG_EV_COUNT || job_busy())
++		return false;
++	r = *sig_read(ev);
++	sig_change(&r, id, value);
++	sig_rec_encode(&r, sig_pending);
++	if (!sig_rec_decode(sig_pending, SIG_REC_LEN, ev, &r))
++		return false;	// a value the setting can't take
++	sig_pending_ev = (uint8_t)ev;
++	return storage_job_post(sig_job, NULL);
++}
++#endif
++
+ #if CONFIG_DMR
+ // The radio's own DMR ID, written into the codeplug (Settings > My radio): the radio core takes it when
+ // codeplug_serial() changes, and a CPS read shows it
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index d09f546..b791991 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -5125,6 +5125,32 @@ static void test_ui_glue(void)
+ 	run(20);
+ 	CHECK(sm.signaling[SIG_EV_BEGIN].dmr == SIG_OUT_DEFAULT && sm.signaling[SIG_EV_BEGIN].fm == SIG_OUT_DEFAULT &&
+ 	      sm.signaling[SIG_EV_BEGIN].hz[0] == 0 && sm.signaling[SIG_EV_BEGIN].ms10[0] == 0);
++	// Settings > Signaling tones: the menu writes the event's record into the settings area, which the radio core
++	// reloads as the CPS write above (no run here: the later timed checks count on the clock as it is)
++	sig_rec_t end;
++	CHECK(ui_svc_setting_get(UI_SET_SIG_DMR + SIG_EV_END) == SIG_OUT_DEFAULT &&
++	      ui_svc_setting_get(UI_SET_SIG_MS + SIG_STEPS * SIG_EV_END) == 0);
++	CHECK(ui_svc_setting_set(UI_SET_SIG_STEP, UI_SIG_STEP(SIG_EV_END, 0, 1200u, 100u)) && storage_job_busy());
++	storage_job_poll();
++	CHECK(kv_sig_len[SIG_EV_END] == SIG_REC_LEN && sig_rec_decode(kv_sig[SIG_EV_END], SIG_REC_LEN, SIG_EV_END, &end) &&
++	      end.hz[0] == 1200 && end.ms10[0] == 10 && end.dmr == SIG_OUT_DEFAULT);
++	CHECK(ui_svc_setting_get(UI_SET_SIG_HZ + SIG_STEPS * SIG_EV_END) == 1200 &&
++	      ui_svc_setting_get(UI_SET_SIG_MS + SIG_STEPS * SIG_EV_END) == 100);
++	// The second step and the output keep the first step
++	CHECK(ui_svc_setting_set(UI_SET_SIG_STEP, UI_SIG_STEP(SIG_EV_END, 1, 900u, 100u)));
++	storage_job_poll();
++	CHECK(ui_svc_setting_set(UI_SET_SIG_DMR + SIG_EV_END, SIG_OUT_BOTH));
++	storage_job_poll();
++	CHECK(sig_rec_decode(kv_sig[SIG_EV_END], SIG_REC_LEN, SIG_EV_END, &end) && end.dmr == SIG_OUT_BOTH &&
++	      end.hz[0] == 1200 && end.hz[1] == 900 && end.ms10[1] == 10);
++	// What the record can't hold is refused: no air copy for idle, a frequency off the 10 Hz grid
++	CHECK(!ui_svc_setting_set(UI_SET_SIG_DMR + SIG_EV_IDLE, SIG_OUT_AIR));
++	CHECK(!ui_svc_setting_set(UI_SET_SIG_STEP, UI_SIG_STEP(SIG_EV_BEGIN, 0, 1575u, 40u)));
++	// A CPS change is seen at once
++	kv_sig_len[SIG_EV_END] = -1;
++	kv_serial++;
++	CHECK(ui_svc_setting_get(UI_SET_SIG_DMR + SIG_EV_END) == SIG_OUT_DEFAULT &&
++	      ui_svc_setting_get(UI_SET_SIG_HZ + SIG_STEPS * SIG_EV_END) == 0);
+ 	// Settings > Sound tones. The four keyed ones (docs/spec/codeplug-settings.md 5.2): on while absent; a set writes
+ 	// a one-byte bool key with no codeplug reload, and the radio core saves the tone as the radio's own
+ 	static const uint8_t tone_ids[] = { UI_SET_CALL_END_TONE, UI_SET_TOT_WARN_TONE, UI_SET_BATTERY_TONE,
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 813391a..b0eb7b9 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -433,6 +433,15 @@ static const flow_t flows[] = {
+ #endif
+ 	// Settings > Display > Language, the last row (i18n.h; set78 = UI_SET_LANGUAGE, 'e' << 8 | 's' = 25971 Spanish,
+ 	// 'e' << 8 | 'n' = 25966 English picked; 0 never picked)
++#if CONFIG_SIG_TONES
++	// Settings > Signaling tones (the row above Advanced) > Start steps: the step editor
++	{ "S signaling tones: start steps", "ok 7 up up ok up up up", "ok",
++	  "screen=sig-chain shows=Start_Tone shows=Standard_sound", 1, false },
++	{ "S signaling tones: type a step", "ok 7 up up ok up up up ok", "ok 1 5 7 0", "shows=1570_Hz", 5, false },
++	{ "S signaling tones: OK to the length", "ok 7 up up ok up up up ok ok 1 5 7 0", "ok", "shows=40_ms", 1, false },
++	{ "S signaling tones: BACK leaves the step", "ok 7 up up ok up up up ok ok 1 5 7 0", "back back",
++	  "screen=group shows=Standard", 2, false },
++#endif
+ 	{ "S language list", "", "ok 7 2 up ok", "screen=language shows=English", 5, false },
+ #if CONFIG_LANG_ES
+ 	{ "S language: Spanish", "", "ok 7 2 up ok down ok", "set78=25971 screen=group shows=Idioma", 7, false },
+@@ -1613,7 +1622,7 @@ static const flow_t flows_f[] = {
+ 	  "writes=1 toast=Saved_channel_3", 1, true },
+ #endif
+ 	// No programmable keys: the Keys group ends at its three general rows (ui.md 3.1)
+-	{ "F no key rows without keys", "ok up ok up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },
++	{ "F no key rows without keys", "ok up ok up up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },
+ #if CONFIG_ZONE_EDIT
+ 	// No CONTEXT: long OK opens a zone's list in Zones and Channel actions in the list (information-architecture 7.5)
+ 	{ "F 23 move the channel in use down", "", "ok down down down down ok long:ok long:ok down ok",

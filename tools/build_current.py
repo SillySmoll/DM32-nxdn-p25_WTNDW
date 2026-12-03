@@ -302,6 +302,9 @@ def prepare(tree, dstar=False):
 	# West Tennessee Digital Wireless: the WTDW visual style (the default), its boot mark, and Settings > Display >
 	# Background color / Text color; last, then the translation files follow the new strings
 	run('git', 'apply', '--binary', PATCH_DIR / 'wtdw-theme.patch', cwd=tree)
+	# WTDW: Settings > Signaling tones and its step editor (RadioFoundry's menu over signaling-tones.patch's engine),
+	# so the start, end and idle tones are set on the radio; before the sync, which adds the new strings
+	run('git', 'apply', '--binary', PATCH_DIR / 'wtdw-signaling-tones-menu.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
