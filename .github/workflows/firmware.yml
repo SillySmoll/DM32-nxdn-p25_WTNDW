@@ -12,7 +12,7 @@ name: Firmware
 
 on:
   push:
-    branches: [main]
+    branches: [main, wtdw]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -211,7 +211,7 @@ jobs:
           path: dist/*
 
       - name: Publish the release
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/wtdw') && github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.package.outputs.version }}
@@ -219,25 +219,43 @@ jobs:
         run: |
           set -eu
           TAG="v$VERSION"
-          {
-            git log -1 --format='%B' "$GITHUB_SHA"
-            echo
-            echo "---"
-            echo "Imagen sin códec AMBE para el Baofeng DM-32UV, compilada desde ${GITHUB_SHA::8}. El web flasher la instala sola"
-            echo "en unos minutos: https://donttellmeimcute.github.io/dm32-web-cps-flasher/ (toma el códec de tu propia radio)."
-            echo
-            echo "El firmware incluye TX de banco de 220 a 230 MHz mediante PTT manual en FM estrecha."
-            echo "Para medir la salida RF, conecta una carga ficticia de 50 Ω."
-            echo
-            echo '```'
-            cat dist/SHA256SUMS
-            echo '```'
-          } > notes.md
+          if [ "$GITHUB_REF" = "refs/heads/wtdw" ]; then
+            DEFAULT_TITLE="WTDW DM32 $VERSION"
+            {
+              git log -1 --format='%B' "$GITHUB_SHA"
+              echo
+              echo "---"
+              echo "West Tennessee Digital Wireless (WTDW) build for the Baofeng DM-32UV, compiled from ${GITHUB_SHA::8}."
+              echo "Flash rfoundry-dm32-$VERSION.bin (the file with no extra word in its name). The NXDN, P25 and Monitor Scan"
+              echo ".bin files are cut-down variants, the .json files are build manifests, and SHA256SUMS checks the downloads."
+              echo "This image contains no AMBE codec: it is taken from your own radio's stock firmware when flashing."
+              echo
+              echo '```'
+              cat dist/SHA256SUMS
+              echo '```'
+            } > notes.md
+          else
+            DEFAULT_TITLE="NXDN-P25-DM32 $VERSION"
+            {
+              git log -1 --format='%B' "$GITHUB_SHA"
+              echo
+              echo "---"
+              echo "Imagen sin códec AMBE para el Baofeng DM-32UV, compilada desde ${GITHUB_SHA::8}. El web flasher la instala sola"
+              echo "en unos minutos: https://donttellmeimcute.github.io/dm32-web-cps-flasher/ (toma el códec de tu propia radio)."
+              echo
+              echo "El firmware incluye TX de banco de 220 a 230 MHz mediante PTT manual en FM estrecha."
+              echo "Para medir la salida RF, conecta una carga ficticia de 50 Ω."
+              echo
+              echo '```'
+              cat dist/SHA256SUMS
+              echo '```'
+            } > notes.md
+          fi
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-              --title "${TITLE:-NXDN-P25-DM32 $VERSION}" --notes-file notes.md
+              --title "${TITLE:-$DEFAULT_TITLE}" --notes-file notes.md
           fi
 
       # Optional: with a token that may run workflows in dm32-web-cps-flasher (secret FLASHER_TOKEN), the flasher
