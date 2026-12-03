@@ -1,19 +1,39 @@
+diff --git a/core/config.h b/core/config.h
+index 3cb1b55..27ef3da 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -267,6 +267,15 @@
+ #if CONFIG_SIG_TONES && !CONFIG_BEEP
+ #error "CONFIG_SIG_TONES needs CONFIG_BEEP"
+ #endif
++// Settings > Signaling tones and its step editor (about 200 bytes of RAM): left out of the builds with the
++// experimental Monitor Scan or Morse tools, which leave no room for it; the tones still come from a codeplug there
++#ifndef CONFIG_SIG_TONES_MENU
++#if CONFIG_SIG_TONES && !(defined(CONFIG_MONITOR_SCAN) && CONFIG_MONITOR_SCAN) && !(defined(CONFIG_CW) && CONFIG_CW)
++#define CONFIG_SIG_TONES_MENU		1
++#else
++#define CONFIG_SIG_TONES_MENU		0
++#endif
++#endif
+ #ifndef CONFIG_FM_TX_TONES
+ #define CONFIG_FM_TX_TONES		CONFIG_FM
+ #endif
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index 6bd39c9..595c03d 100644
+index 6bd39c9..e62498a 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
 @@ -2883,6 +2883,9 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
  #endif
  	ui_svc_poll();
  	ui_svc_keys_poll();
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +	ui_svc_sig_poll();
 +#endif
  #if CONFIG_ZONE_EDIT
  	ui_svc_zone_poll();
  #endif
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 956cbfc..763af19 100644
+index 956cbfc..81663a4 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -33,6 +33,7 @@
@@ -38,7 +58,7 @@ index 956cbfc..763af19 100644
  	     v_digital_rx_level, n_digital_rx_level),
  #endif
  };
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +// Signaling tones (core/radio/sigtone.h): where each sounds (sig_out_t). The reception's end has no on air copy:
 +// nothing is sent then
 +static const int16_t v_sigout[] = { 0, 1, 2, 3, 4 };
@@ -74,7 +94,7 @@ index 956cbfc..763af19 100644
  	GROUP_T(TRN(SET_ROW_POWER_SAVING, "Power saving"), TRN(SET_TITLE_POWER_SAVING, "Power Saving"), s_power),
  	GROUP(TRN(SET_ROW_KEYS, "Keys"), s_keys), GROUP(TRN(WORD_KEY_LOCK, "Key lock"), s_lock),
  	GROUP_T(TRN(SET_ROW_MY_RADIO, "My radio"), TRN(SET_TITLE_MY_RADIO, "My Radio"), s_my_radio),
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +	GROUP_T(TRN(SET_ROW_SIGNALING_TONES, "Signaling tones"), TRN(SET_TITLE_SIGNALING_TONES, "Signaling Tones"),
 +		s_sigtones),
 +#endif
@@ -85,7 +105,7 @@ index 956cbfc..763af19 100644
  	.count = settings_count, .item = settings_item, .select = settings_select,
  };
  
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +// ======================= Signaling tone steps (Settings > Signaling tones) =======================
 +// One event's ten steps (the frame's arg is the sig_event_t). OK on a step opens its frequency: digits type it, Up /
 +// Down / the knob step it by 10, OK takes it and opens the length, OK again saves both. BACK leaves the step as it was.
@@ -293,7 +313,7 @@ index 956cbfc..763af19 100644
  		set_value_text(s, edit ? set_value : ui_svc_setting_get(s->id), it->value, sizeof it->value);
  	else if (s->id == SA_LANGUAGE)
  		str_copy(it->value, sizeof it->value, lang_name(lang_current()));
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +	else if (s->id >= SA_SIG_BEGIN && s->id <= SA_SIG_IDLE)
 +		sc_summary(it->value, sizeof it->value, (uint8_t)(s->id - SA_SIG_BEGIN));
 +#endif
@@ -304,7 +324,7 @@ index 956cbfc..763af19 100644
  #endif
  		case SA_RESET: ui_push(SCR_CONFIRM, 0); break;
  		case SA_LANGUAGE: ui_push(SCR_LANGUAGE, 0); break;
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +		case SA_SIG_BEGIN ... SA_SIG_IDLE: ui_push(SCR_SIG_CHAIN, (uint16_t)(s->id - SA_SIG_BEGIN)); break;
 +#endif
  #if DATA_IDS
@@ -314,7 +334,7 @@ index 956cbfc..763af19 100644
  #if CONFIG_BACKLIGHT_TEST
  	[SCR_BL_TEST] = &bl_test_screen,
  #endif
-+#if CONFIG_UI_SETTINGS && CONFIG_SIG_TONES
++#if CONFIG_UI_SETTINGS && CONFIG_SIG_TONES_MENU
 +	[SCR_SIG_CHAIN] = &sc_screen,
 +#endif
  #if CONFIG_REF_TRIM
@@ -373,7 +393,7 @@ index d8bed4b..5674aa7 100644
  // the key's own action elsewhere; ACT_NONE for nothing. Any other action comes back as it is (CONFIG_KEY_ASSIGN)
  uint8_t ui_svc_home_key(uint8_t action, uint8_t gesture, bool home);
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index af5c096..e78c30a 100644
+index af5c096..ef18c39 100644
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
 @@ -25,6 +25,7 @@
@@ -388,7 +408,7 @@ index af5c096..e78c30a 100644
  static bool data_id_post(uint16_t key, uint32_t id);	// a job too: the key's write is the housekeeping task's
  #endif
  
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +static int32_t sig_get(uint8_t id);
 +static bool sig_post(uint8_t id, int32_t value);	// a job: the record's write is the housekeeping task's
 +#endif
@@ -401,7 +421,7 @@ index af5c096..e78c30a 100644
  		       id == UI_SET_POS_FIXED_LON ? pc.fix_lon : pc.dmr_gps;
  	}
 +#endif
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +	case UI_SET_SIG_DMR ... UI_SET_SIG_MS_LAST:
 +		return sig_get(id);
  #endif
@@ -412,7 +432,7 @@ index af5c096..e78c30a 100644
  		return true;
  	}
 +#endif
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +	case UI_SET_SIG_DMR ... UI_SET_SIG_STEP:
 +		return sig_post(id, value);
  #endif
@@ -422,7 +442,7 @@ index af5c096..e78c30a 100644
  }
  #endif
  
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +// Signaling tones (Settings > Signaling tones): each event's record is a key of the settings area
 +// (CODEPLUG_KEY_SIG_BEGIN + sig_event_t, sigtone.h SIG_REC_LEN). The radio core reloads them whenever
 +// codeplug_kv_serial() moves on, so writing the record is all a change needs. The UI reads a copy that
@@ -544,13 +564,14 @@ index 9f69e24..77e38c4 100644
  WEAK uint8_t ui_svc_home_key(uint8_t action, uint8_t gesture, bool home) { (void)gesture; (void)home; return action; }
  WEAK bool ui_svc_key_offered(uint8_t id, int32_t value) { (void)id; (void)value; return false; }
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index d09f546..1ec6485 100644
+index d09f546..357e1b2 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -5125,6 +5125,36 @@ static void test_ui_glue(void)
+@@ -5125,6 +5125,38 @@ static void test_ui_glue(void)
  	run(20);
  	CHECK(sm.signaling[SIG_EV_BEGIN].dmr == SIG_OUT_DEFAULT && sm.signaling[SIG_EV_BEGIN].fm == SIG_OUT_DEFAULT &&
  	      sm.signaling[SIG_EV_BEGIN].hz[0] == 0 && sm.signaling[SIG_EV_BEGIN].ms10[0] == 0);
++#if CONFIG_SIG_TONES_MENU
 +	// Settings > Signaling tones: the menu writes the event's record into the settings area, which the radio core
 +	// reloads as the CPS write above (no run here: the later timed checks count on the clock as it is)
 +	sig_rec_t end;
@@ -581,18 +602,19 @@ index d09f546..1ec6485 100644
 +	ui_svc_sig_poll();
 +	CHECK(ui_svc_setting_get(UI_SET_SIG_DMR + SIG_EV_END) == SIG_OUT_DEFAULT &&
 +	      ui_svc_setting_get(UI_SET_SIG_HZ + SIG_STEPS * SIG_EV_END) == 0);
++#endif
  	// Settings > Sound tones. The four keyed ones (docs/spec/codeplug-settings.md 5.2): on while absent; a set writes
  	// a one-byte bool key with no codeplug reload, and the radio core saves the tone as the radio's own
  	static const uint8_t tone_ids[] = { UI_SET_CALL_END_TONE, UI_SET_TOT_WARN_TONE, UI_SET_BATTERY_TONE,
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 813391a..b0eb7b9 100644
+index 813391a..9c29ac9 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -433,6 +433,15 @@ static const flow_t flows[] = {
  #endif
  	// Settings > Display > Language, the last row (i18n.h; set78 = UI_SET_LANGUAGE, 'e' << 8 | 's' = 25971 Spanish,
  	// 'e' << 8 | 'n' = 25966 English picked; 0 never picked)
-+#if CONFIG_SIG_TONES
++#if CONFIG_SIG_TONES_MENU
 +	// Settings > Signaling tones (the row above Advanced) > Start steps: the step editor
 +	{ "S signaling tones: start steps", "ok 7 up up ok up up up", "ok",
 +	  "screen=sig-chain shows=Start_Tone shows=Standard_sound", 1, false },
@@ -604,12 +626,15 @@ index 813391a..b0eb7b9 100644
  	{ "S language list", "", "ok 7 2 up ok", "screen=language shows=English", 5, false },
  #if CONFIG_LANG_ES
  	{ "S language: Spanish", "", "ok 7 2 up ok down ok", "set78=25971 screen=group shows=Idioma", 7, false },
-@@ -1613,7 +1622,7 @@ static const flow_t flows_f[] = {
+@@ -1613,7 +1622,11 @@ static const flow_t flows_f[] = {
  	  "writes=1 toast=Saved_channel_3", 1, true },
  #endif
  	// No programmable keys: the Keys group ends at its three general rows (ui.md 3.1)
--	{ "F no key rows without keys", "ok up ok up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },
++#if CONFIG_SIG_TONES_MENU	// Signaling tones sits between My radio and Advanced: one more Up to Keys
 +	{ "F no key rows without keys", "ok up ok up up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },
++#else
+ 	{ "F no key rows without keys", "ok up ok up up up up ok", "down down down", "focus=Long hides=Key_1", 3, false },
++#endif
  #if CONFIG_ZONE_EDIT
  	// No CONTEXT: long OK opens a zone's list in Zones and Channel actions in the list (information-architecture 7.5)
  	{ "F 23 move the channel in use down", "", "ok down down down down ok long:ok long:ok down ok",
