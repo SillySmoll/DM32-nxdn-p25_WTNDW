@@ -419,6 +419,10 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-zone-scan-lists.patch', cwd=tree)
 	# The scan lists' tab count builds in every host test, with the board macro unset
 	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-zone-scan-lists-host-build.patch', cwd=tree)
+	# West Tennessee Digital Wireless: the WTDW visual style (the default), its boot mark and icon hub, and Settings >
+	# Display > Background color / Text color; last, then the translation files follow the new strings
+	run('git', 'apply', '--binary', PATCH_DIR / 'wtdw-theme.patch', cwd=tree)
+	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	run('git', 'submodule', 'update', '--init', '--depth=1', 'third_party/FreeRTOS-Kernel', cwd=tree)
 
 
