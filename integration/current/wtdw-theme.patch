@@ -150,7 +150,7 @@ index e717187..684f0aa 100644
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 9c0a4a1..3e40088 100644
+index 9c0a4a1..361cd74 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -40,9 +40,26 @@ static uint8_t ui_theme;
@@ -419,7 +419,159 @@ index 9c0a4a1..3e40088 100644
  }
  
  uint8_t ui_theme_get(void) { return ui_theme; }
-@@ -1374,6 +1584,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
+@@ -533,23 +743,101 @@ static uint8_t rssi_bars(int16_t dbm)
+ 	return 0;
+ }
+ 
+-/* Factory-inspired antenna and rising bars: existing footprint and thresholds.
+- * Zero denotes unavailable RSSI in the graph. */
+-static __attribute__((noinline)) void factory_signal(int x, int y, int w, int h,
+-                                        int16_t dbm, color_t fg, color_t on, color_t off)
++// The status strip's signal icon, every visual style: a "T" antenna always, then four rising bars, green and lit to
++// the signal strength while a call or carrier comes in (outlines alone otherwise), or while transmitting two red
++// zigzag waves rising to the right in their place
++#define SIG_RX_GREEN	RGB565(40, 205, 70)
++#define SIG_RX_EDGE	RGB565(0, 90, 25)
++#define SIG_TX_RED	RGB565(235, 30, 30)
++
++static void sig_dot(int x, int y, int t, color_t c)
+ {
+-    uint8_t lit = rssi_bars(dbm);
+-    if (w < 13 || h < 6) {
+-        gfx_icon_bars(x, y, w, h, 4, lit, on, off);
+-        return;
+-    }
+-    gfx_hline(x, y, 5, fg);
+-    gfx_pixel(x + 1, y + 1, fg);
+-    gfx_pixel(x + 3, y + 1, fg);
+-    gfx_vline(x + 2, y + 2, h - 2, fg);
+-    gfx_icon_bars(x + 6, y, w - 6, h, 4, lit, on, off);
++	gfx_fill(x, y, t, t, c);
++}
++
++// A line t pixels thick from (x0, y0) to (x1, y1)
++static void sig_line(int x0, int y0, int x1, int y1, int t, color_t c)
++{
++	int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
++	int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
++	int e = dx + dy;
++	for (;;) {
++		sig_dot(x0, y0, t, c);
++		if (x0 == x1 && y0 == y1)
++			break;
++		int e2 = 2 * e;
++		if (e2 >= dy) {
++			e += dy;
++			x0 += sx;
++		}
++		if (e2 <= dx) {
++			e += dx;
++			y0 += sy;
++		}
++	}
+ }
+ 
++// One wave in the box (x, y, w, h): up, down a little, up again to the top right corner, and an arrow head there
++static void sig_wave(int x, int y, int w, int h, int t, color_t c)
++{
++	int x1 = x + w / 3, y1 = y + h / 5;
++	int x2 = x + w / 2, y2 = y + h - t - 1;
++	int x3 = x + w - t, y3 = y;
++	sig_line(x, y + h - t, x1, y1, t, c);
++	sig_line(x1, y1, x2, y2, t, c);
++	sig_line(x2, y2, x3, y3, t, c);
++	int a = h / 2 + 1 > 3 ? h / 2 + 1 : 3;	// the head: a solid corner pointing up and right
++	for (int r = 0; r < a; r++)
++		gfx_hline(x3 + t - a + r, y3 + r, a - r, c);
++}
++
++// The width the icon takes for height h
++// The antenna's width for height h: a smaller funnel on a short strip
++static int sig_antenna_w(int h)
++{
++	return h >= 10 ? (h >= 12 ? 2 : 1) + 6 : 5;
++}
++
++static int sig_width(int h)
++{
++	return sig_antenna_w(h) + 2 + h + 2;
++}
++
++static __attribute__((noinline)) void signal_icon(int x, int y, int h, radio_state_t st, int16_t dbm, color_t fg,
++						  color_t off)
++{
++	int t = h >= 12 ? 2 : 1;
++	// The antenna: a two-row top bar, then a funnel narrowing one pixel a side a row (clean 45-degree edges) into a
++	// stem t pixels wide to the bottom
++	int stem = t, aw = sig_antenna_w(h), r = 0;
++	gfx_hline(x, y, aw, fg);
++	gfx_hline(x, y + 1, aw, fg);
++	for (int in = 1; (aw - 2 * in) > stem && r + 2 < h; in++, r++)
++		gfx_hline(x + in, y + 2 + r, aw - 2 * in, fg);
++	gfx_fill(x + (aw - stem) / 2, y + 2 + r, stem, h - 2 - r, fg);
++	int bx = x + aw + 2, bw = sig_width(h) - aw - 2;
++	if (st == RS_TX) {
++		// Two steep waves, the lower one a little left of the upper, as a stack of rising zigzags
++		int wh = (h - 1) / 2, ww = bw * 3 / 5;
++		sig_wave(bx + bw - ww, y, ww, wh, 2, SIG_TX_RED);
++		sig_wave(bx, y + h - wh, ww, wh, 2, SIG_TX_RED);
++		return;
++	}
++	uint8_t lit = st == RS_RX ? rssi_bars(dbm) : 0;
++	int step = bw / 4, w1 = step - 1 > 1 ? step - 1 : 1;
++	for (int i = 0; i < 4; i++) {
++		int bh = h * (i + 1) / 4, xx = bx + i * step, yy = y + h - bh;
++		if (i < lit) {
++			gfx_fill(xx, yy, w1, bh, w1 > 3 ? SIG_RX_EDGE : SIG_RX_GREEN);
++			if (w1 > 3 && bh > 2)
++				gfx_fill(xx + 1, yy + 1, w1 - 2, bh - 2, SIG_RX_GREEN);
++		} else {
++			gfx_rect(xx, yy, w1, bh, off);
++		}
++	}
++}
++
++
+ 
+ // The mode word: AM where an FM channel or the VFO is received in AM (the air band); a channel of another kind
+ // (docs/spec/channel-modes.md) its kind's short name
+@@ -800,13 +1088,28 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+             else
+                 gfx_icon_battery(rx, by, bw, bh, s->battery_pct, sfg, bc);
+ 		}
+-		int sw = bh + 4;
+-		rx -= sw + f->w / 2;
+-        if (factory_ui_enabled())
+-            factory_signal(rx, by - 1, sw, bh + 1, v->rssi_dbm, sfg,
+-                           filled ? sfg : ui_col.rx, filled ? ui_col.idle : ui_col.line);
+-        else
+-            gfx_icon_bars(rx, by - 1, sw, bh + 1, 4, rssi_bars(v->rssi_dbm), sfg, filled ? ui_col.idle : ui_col.line);
++		// A status word on the left (dual watch, scanning, monitor) needs the room: the icon keeps the bars' old height
++		bool busy = s->scanning || v->monitor;
++#if CONFIG_DUAL_WATCH
++		busy = busy || s->dual.on;
++#endif
++		if (w >= 200 && !busy) {	// as tall as the strip allows
++			int sh = ph - 4 > bh + 1 ? ph - 4 : bh + 1;
++			int sw = sig_width(sh);
++			rx -= sw + f->w / 2;
++			signal_icon(rx, (ph - sh) / 2, sh, st, v->rssi_dbm, sfg, filled ? sfg : ui_col.dim);
++		} else {	// short of room: the bars in their old footprint (green on a call, all red on TX), a thin antenna
++			int sw = bh + 4;
++			rx -= sw + f->w / 2;
++			bool tx = st == RS_TX;
++			gfx_icon_bars(rx, by - 1, sw, bh + 1, 4, tx ? 4 : st == RS_RX ? rssi_bars(v->rssi_dbm) : 0,
++				      tx ? SIG_TX_RED : SIG_RX_GREEN, filled ? ui_col.idle : ui_col.line);
++			if (w >= 200) {
++				rx -= 4;
++				gfx_hline(rx, by - 1, 3, sfg);
++				gfx_vline(rx + 1, by, bh, sfg);
++			}
++		}
+ 	}
+ 	// Icons one cell high, drawn from lines: an envelope with the unread count, a padlock while the keys are locked
+ 	int ih = f->ascent - 2 < 5 ? 5 : f->ascent - 2, iy = ty + f->ascent - ih;
+@@ -1374,6 +1677,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
  		kawaii_boot(board_name, version, line1, line2);
  		return;
  	}
@@ -430,7 +582,55 @@ index 9c0a4a1..3e40088 100644
  #endif
  	int w = gfx_width(), h = gfx_height();
  	const ui_layout_t *L = &ui_layout;
-@@ -5449,6 +5663,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
+@@ -4239,6 +4546,39 @@ void ui_classic_recent_update(const radio_view_t *v, uint32_t now) { (void)v; (v
+ void ui_classic_recent_reset(void) {}
+ #endif
+ 
++// A trunked channel whose system can't be found (no control channel lock): a DMR Tier III or P25 trunked channel
++// still hunting for its control channel (not on its fallback channel, which works)
++static bool out_of_range(const radio_view_t *v)
++{
++	if (v->state == RS_TX || v->hotspot)
++		return false;
++#if CONFIG_DMR_TRUNK
++	if (v->t3.sys != 0 && !v->t3.unavail && v->t3.fallback == 0 && (!v->t3.on || v->t3.state == T3_HUNT))
++		return true;
++#endif
++#if CONFIG_P25_TRUNK
++	if (v->ch.mode == RADIO_MODE_P25 && v->ch.kind == CODEPLUG_KIND_P25_TRUNK && v->p25.trunk == RADIO_P25_TRUNK_HUNT)
++		return true;
++#endif
++	(void)v;
++	return false;
++}
++
++// OUT OF RANGE in black on a bright red bar over the channel's information (the talk and chips rows), every style
++static void draw_out_of_range(const radio_view_t *v)
++{
++	if (!out_of_range(v))
++		return;
++	const ui_layout_t *L = &ui_layout;
++	const font_t *f = L->medium != NULL ? L->medium : L->small;
++	int y = L->talk_y, h = L->chips_y + L->small->h - L->talk_y;
++	if (h < f->h + 4)
++		h = f->h + 4;
++	const char *txt = TR(HOME_OUT_OF_RANGE, "OUT OF RANGE");
++	gfx_fill(0, y, gfx_width(), h, RGB565(235, 20, 20));
++	gfx_text(f, (gfx_width() - gfx_text_width(f, txt)) / 2, y + (h - f->h) / 2, txt, RGB565(0, 0, 0));
++}
++
+ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ {
+ #if CONFIG_DUAL_WATCH
+@@ -4295,6 +4635,7 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+ 		}
+ #endif
+ 		draw_activity(v, s);
++		draw_out_of_range(v);
+ 	}
+ 	ui_draw_banner(s);
+ 	ui_draw_bottom(s, home_hint(v, s));
+@@ -5449,6 +5790,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
  	if (top + capacity < l->count)
  		gfx_fill(w - 3, bottom - 4, 3, 3, ui_col.priv);
  }
@@ -502,7 +702,7 @@ index 9c0a4a1..3e40088 100644
  #endif
  
  #include "factory_hub_art.inc"
-@@ -5512,6 +5791,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
+@@ -5512,6 +5918,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
  		ui_draw_bottom(s, l->hint);
  		return;
  	}
@@ -1092,6 +1292,24 @@ index 9d1e7b8..e1fee60 100644
  a record with its own length, so `settings_t` grows by appending fields, and a short page fills the fields it has.
  
  | Rule | Why |
+diff --git a/tests/host/gfxTest.c b/tests/host/gfxTest.c
+index e72dd51..a040307 100644
+--- a/tests/host/gfxTest.c
++++ b/tests/host/gfxTest.c
+@@ -687,7 +687,12 @@ int main(void)
+ 	flushes = flushed_rows = 0;
+ 	gfx_flush();
+ 	CHECK(flushes == 0);
+-	v.rssi_dbm = -80;
++	v.rssi_dbm = -80;	// idle: the signal bars stay unlit (they light only on a call), nothing to send
++	ui_draw_home(&v, &s);
++	flushes = flushed_rows = 0;
++	gfx_flush();
++	CHECK(flushes == 0);
++	s.battery_pct = 50;	// a change on the strip alone sends the strip's rows alone
+ 	ui_draw_home(&v, &s);
+ 	flushes = flushed_rows = 0;
+ 	gfx_flush();
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
 index ff1dd66..00b1a54 100644
 --- a/tests/host/sim/ui_sim.c
@@ -1113,10 +1331,31 @@ index ff1dd66..00b1a54 100644
  	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
  	ui_svc_setting_set(UI_SET_TOT_S, 180);
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..4535d4f 100644
+index 67d22f5..13eddbb 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -2670,6 +2670,13 @@ static void home_name_layout_checks(void)
+@@ -151,7 +151,10 @@ static const flow_t flows[] = {
+ 	{ "P25 dual watch: A in P25", "dlmode:p25", "quick 7", "dual=1 sel=A shows=P25 hides=No_tone hides=12.5k", 2, false },
+ #if CONFIG_P25_TRUNK
+ 	// A trunked channel: the talk line says what the follower does, never what PTT calls (it is receive only)
+-	{ "P25 trunked home: finding the system", "dlmode:p25", "p25t:1", "screen=home shows=Finding_system hides=TG_1",
++	// No control channel: OUT OF RANGE over the channel's information (it covers "Finding system")
++	{ "P25 trunked home: finding the system", "dlmode:p25", "p25t:1", "screen=home shows=OUT_OF_RANGE hides=TG_1",
++	  0, false },
++	{ "P25 trunked home: in range again", "dlmode:p25 p25t:1", "p25t:2", "screen=home hides=OUT_OF_RANGE",
+ 	  0, false },
+ 	{ "P25 trunked home: control channel", "dlmode:p25", "p25t:2", "screen=home shows=Control_channel hides=RX_only",
+ 	  0, false },
+@@ -1200,7 +1203,7 @@ static const flow_t flows[] = {
+ 	  "screen=zone focus=05_Metro_DMR toast=System_not_set_up", 3, false },
+ 	{ "T Home on a trunked channel: the system and Ready", "t3 dlpos:3", "", "screen=home shows=County shows=Ready hides=CC",
+ 	  0, false },
+-	{ "T Home while hunting", "t3 dlpos:3 t3state:hunt", "", "screen=home shows=Searching", 0, false },
++	{ "T Home while hunting", "t3 dlpos:3 t3state:hunt", "", "screen=home shows=OUT_OF_RANGE", 0, false },
+ 	{ "T Home on the fallback channel", "t3 dlpos:3 t3state:fallback", "", "screen=home shows=Fallback", 0, false },
+ 	{ "T back on the system", "t3 dlpos:3 t3state:fallback", "t3state:back", "screen=home toast=Back_on_County", 0, false },
+ 	{ "T Home on a channel without its system", "t3 dlpos:5", "", "screen=home shows=System_not_set_up", 0, false },
+@@ -2670,6 +2673,13 @@ static void home_name_layout_checks(void)
  	static const char frequency[] = "453.625";
  	char error[256], issues[1][160];
  	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
@@ -1130,7 +1369,7 @@ index 67d22f5..4535d4f 100644
  	int name = sim_text_height(channel), freq = sim_text_height(frequency);
  	if (name == 0 || freq <= name ||
  	    !sim_run("ok 7 2 down down down down down down down down down expect:shows=Large_channel_name ok long:back wait:2000",
-@@ -2702,7 +2709,7 @@ static void factory_menu_icon_checks(void)
+@@ -2702,7 +2712,7 @@ static void factory_menu_icon_checks(void)
      for (unsigned g = 0; g < 2; ++g) {
          char err[240] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
@@ -1139,7 +1378,7 @@ index 67d22f5..4535d4f 100644
              printf("FAIL menu icons setup [%s]: %s\n", sizes[g], err); fails++; continue;
          }
          for (unsigned focus = 0; focus < 7; ++focus) {
-@@ -2747,7 +2754,7 @@ static void factory_digital_checks(void)
+@@ -2747,7 +2757,7 @@ static void factory_digital_checks(void)
              char err[240] = "", cmd[120], issues[1][160];
              sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
              snprintf(cmd, sizeof cmd, "dlmode:%s battery:100", modes[m].mode);
@@ -1148,7 +1387,7 @@ index 67d22f5..4535d4f 100644
                  !sim_run(cmd, err, sizeof err)) { printf("FAIL Classic setup %s %s: %s\n", sizes[g], modes[m].mode, err); fails++; continue; }
              if (m == 0 && !sim_run("expect:shows=S0 expect:shows=CC expect:shows=TS", err, sizeof err)) { printf("FAIL Classic DMR persistent fields: %s\n", err); fails++; }
              if (m != 0) {
-@@ -2806,7 +2813,7 @@ static void factory_wiresx_checks(void)
+@@ -2806,7 +2816,7 @@ static void factory_wiresx_checks(void)
      for (unsigned i = 0; i < 2; ++i) {
          char err[256] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -1157,7 +1396,7 @@ index 67d22f5..4535d4f 100644
              printf("FAIL Classic WIRES-X setup %s: %s\n", sizes[i], err); fails++; continue;
          }
          const char *paths[] = {"quick 9 expect:screen=wiresx back back", "quick 9 expect:screen=wiresx ok expect:shows=Waiting_for_node back back", "quick 9 expect:screen=wiresx down ok 0 0 0 1 4 ok expect:shows=Waiting_for_node back back"};
-@@ -2828,7 +2835,7 @@ static void factory_dual_zone_checks(void)
+@@ -2828,7 +2838,7 @@ static void factory_dual_zone_checks(void)
      for (unsigned i = 0; i < 2; ++i) {
          char err[256] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -1166,7 +1405,7 @@ index 67d22f5..4535d4f 100644
              printf("FAIL Classic two zones [%s]: %s %s\n", sizes[i], err, err[0] ? "" : issues[0]); fails++;
          } else printf("# PASS Classic two zones, frequencies and idle meters [%s]\n", sizes[i]);
      }
-@@ -2841,7 +2848,7 @@ static void factory_classic_checks(void)
+@@ -2841,7 +2851,7 @@ static void factory_classic_checks(void)
      for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
          char err[240] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -1175,7 +1414,7 @@ index 67d22f5..4535d4f 100644
                       "expect:shows=Factory_Classic long:back wait:2000", err, sizeof err) ||
              ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_FACTORY ||
              !sim_run("reboot battery:100 expect:shows=100%", err, sizeof err) ||
-@@ -2934,7 +2941,7 @@ static void centered_home_checks(void)
+@@ -2934,7 +2944,7 @@ static void centered_home_checks(void)
  		char err[240] = "", issues[1][160];
  		sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
  		int old_height = ui_layout.strip_h;
@@ -1184,7 +1423,7 @@ index 67d22f5..4535d4f 100644
  			     "expect:shows=Centered_Home long:back wait:2000 expect:shows=Local_repeaters "
  			     "expect:centered=COUNTY_DMR expect:centered=TG_3100_USA", err, sizeof err) ||
  		    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_CENTERED || ui_layout.strip_h <= old_height ||
-@@ -3160,8 +3167,22 @@ int main(int argc, char **argv)
+@@ -3160,8 +3170,22 @@ int main(int argc, char **argv)
  #endif
  	{
  		char err[256];
