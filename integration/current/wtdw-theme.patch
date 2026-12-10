@@ -1113,7 +1113,7 @@ index ff1dd66..00b1a54 100644
  	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
  	ui_svc_setting_set(UI_SET_TOT_S, 180);
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..620d7c2 100644
+index 67d22f5..4535d4f 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -2670,6 +2670,13 @@ static void home_name_layout_checks(void)
@@ -1139,6 +1139,33 @@ index 67d22f5..620d7c2 100644
              printf("FAIL menu icons setup [%s]: %s\n", sizes[g], err); fails++; continue;
          }
          for (unsigned focus = 0; focus < 7; ++focus) {
+@@ -2747,7 +2754,7 @@ static void factory_digital_checks(void)
+             char err[240] = "", cmd[120], issues[1][160];
+             sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
+             snprintf(cmd, sizeof cmd, "dlmode:%s battery:100", modes[m].mode);
+-            if (!sim_run("ok 7 2 down down down down down down down down ok ok ok long:back wait:2000", err, sizeof err) ||
++            if (!sim_run("ok 7 2 down down down down down down down down ok ok ok ok long:back wait:2000", err, sizeof err) ||
+                 !sim_run(cmd, err, sizeof err)) { printf("FAIL Classic setup %s %s: %s\n", sizes[g], modes[m].mode, err); fails++; continue; }
+             if (m == 0 && !sim_run("expect:shows=S0 expect:shows=CC expect:shows=TS", err, sizeof err)) { printf("FAIL Classic DMR persistent fields: %s\n", err); fails++; }
+             if (m != 0) {
+@@ -2806,7 +2813,7 @@ static void factory_wiresx_checks(void)
+     for (unsigned i = 0; i < 2; ++i) {
+         char err[256] = "", issues[1][160];
+         sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
+-        if (!sim_run("ok 7 2 down down down down down down down down ok ok ok long:back wait:2000 vfokey quick 4 4 back wait:4000", err, sizeof err)) {
++        if (!sim_run("ok 7 2 down down down down down down down down ok ok ok ok long:back wait:2000 vfokey quick 4 4 back wait:4000", err, sizeof err)) {
+             printf("FAIL Classic WIRES-X setup %s: %s\n", sizes[i], err); fails++; continue;
+         }
+         const char *paths[] = {"quick 9 expect:screen=wiresx back back", "quick 9 expect:screen=wiresx ok expect:shows=Waiting_for_node back back", "quick 9 expect:screen=wiresx down ok 0 0 0 1 4 ok expect:shows=Waiting_for_node back back"};
+@@ -2828,7 +2835,7 @@ static void factory_dual_zone_checks(void)
+     for (unsigned i = 0; i < 2; ++i) {
+         char err[256] = "", issues[1][160];
+         sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
+-        if (!sim_run("ok 7 2 down down down down down down down down ok ok ok long:back wait:2000 quick 7 ctx 1 zone+ wait:500 expect:dual=1 expect:shows=Local_repeaters expect:shows=Simplex expect:shows=453.625 expect:shows=146.520 expect:shows=S0", err, sizeof err) || sim_layout_issues(issues, 1)) {
++        if (!sim_run("ok 7 2 down down down down down down down down ok ok ok ok long:back wait:2000 quick 7 ctx 1 zone+ wait:500 expect:dual=1 expect:shows=Local_repeaters expect:shows=Simplex expect:shows=453.625 expect:shows=146.520 expect:shows=S0", err, sizeof err) || sim_layout_issues(issues, 1)) {
+             printf("FAIL Classic two zones [%s]: %s %s\n", sizes[i], err, err[0] ? "" : issues[0]); fails++;
+         } else printf("# PASS Classic two zones, frequencies and idle meters [%s]\n", sizes[i]);
+     }
 @@ -2841,7 +2848,7 @@ static void factory_classic_checks(void)
      for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
          char err[240] = "", issues[1][160];
