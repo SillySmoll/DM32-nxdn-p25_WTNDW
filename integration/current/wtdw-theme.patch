@@ -25,6 +25,38 @@ index a15bbc2..8161d1a 100644
  } settings_t;
  
  // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+diff --git a/core/ui/fmt.c b/core/ui/fmt.c
+index c07f973..ef3fbfd 100644
+--- a/core/ui/fmt.c
++++ b/core/ui/fmt.c
+@@ -186,6 +186,15 @@ void sb_age(sbuf_t *b, uint32_t ms)
+ 	sb_str(b, TEXT_ALT_CLOSE);
+ }
+ 
++// "14m" with no " ago": where the age's column is narrow (Home's list of calls heard, which gives the room to the
++// talkgroup's name)
++void sb_age_short(sbuf_t *b, uint32_t ms)
++{
++	char unit;
++	sb_u32(b, age_unit(ms, &unit), 1);
++	sb_chr(b, unit);
++}
++
+ void sb_degrees(sbuf_t *b, int32_t e7)
+ {
+ 	uint32_t v = (uint32_t)(e7 < 0 ? -(int64_t)e7 : e7);
+diff --git a/core/ui/fmt.h b/core/ui/fmt.h
+index 6f662a2..b350d48 100644
+--- a/core/ui/fmt.h
++++ b/core/ui/fmt.h
+@@ -36,6 +36,7 @@ void sb_mmss(sbuf_t *b, uint32_t seconds);
+ // Elapsed time as a short age: 45s, 14m, 3h, 2d
+ void sb_age(sbuf_t *b, uint32_t ms);		// text alternates, longest first (font.h)
+ void sb_age_long(sbuf_t *b, uint32_t ms);	// "14m ago", no alternates (for wrapped text)
++void sb_age_short(sbuf_t *b, uint32_t ms);	// "14m": no " ago" (narrow columns)
+ // Degrees from 1e-7 degree units with 4 decimals: -84.3880
+ void sb_degrees(sbuf_t *b, int32_t e7);
+ // A latitude or longitude with 6 decimals (0.1 m) and its hemisphere: "33.990512 N"
 diff --git a/core/ui/ui.c b/core/ui/ui.c
 index e22b688..86133de 100644
 --- a/core/ui/ui.c
@@ -150,7 +182,7 @@ index e717187..684f0aa 100644
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 9c0a4a1..361cd74 100644
+index 9c0a4a1..6cf1319 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -40,9 +40,26 @@ static uint8_t ui_theme;
@@ -435,6 +467,12 @@ index 9c0a4a1..361cd74 100644
 +#define SIG_TX_RED	RGB565(235, 30, 30)
 +
 +static void sig_dot(int x, int y, int t, color_t c)
++{
++	gfx_fill(x, y, t, t, c);
++}
++
++// A line t pixels thick from (x0, y0) to (x1, y1)
++static void sig_line(int x0, int y0, int x1, int y1, int t, color_t c)
  {
 -    uint8_t lit = rssi_bars(dbm);
 -    if (w < 13 || h < 6) {
@@ -446,12 +484,6 @@ index 9c0a4a1..361cd74 100644
 -    gfx_pixel(x + 3, y + 1, fg);
 -    gfx_vline(x + 2, y + 2, h - 2, fg);
 -    gfx_icon_bars(x + 6, y, w - 6, h, 4, lit, on, off);
-+	gfx_fill(x, y, t, t, c);
-+}
-+
-+// A line t pixels thick from (x0, y0) to (x1, y1)
-+static void sig_line(int x0, int y0, int x1, int y1, int t, color_t c)
-+{
 +	int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
 +	int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
 +	int e = dx + dy;
@@ -469,8 +501,8 @@ index 9c0a4a1..361cd74 100644
 +			y0 += sy;
 +		}
 +	}
- }
- 
++}
++
 +// One wave in the box (x, y, w, h): up, down a little, up again to the top right corner, and an arrow head there
 +static void sig_wave(int x, int y, int w, int h, int t, color_t c)
 +{
@@ -495,8 +527,8 @@ index 9c0a4a1..361cd74 100644
 +static int sig_width(int h)
 +{
 +	return sig_antenna_w(h) + 2 + h + 2;
-+}
-+
+ }
+ 
 +static __attribute__((noinline)) void signal_icon(int x, int y, int h, radio_state_t st, int16_t dbm, color_t fg,
 +						  color_t off)
 +{
@@ -582,7 +614,78 @@ index 9c0a4a1..361cd74 100644
  #endif
  	int w = gfx_width(), h = gfx_height();
  	const ui_layout_t *L = &ui_layout;
-@@ -4239,6 +4546,39 @@ void ui_classic_recent_update(const radio_view_t *v, uint32_t now) { (void)v; (v
+@@ -2734,6 +3041,41 @@ static void recent_dmr_identity(sbuf_t *b, const ui_recent_t *r)
+ 	}
+ }
+ 
++// Talkgroup names for Home's list of calls heard, kept so a redraw doesn't search the contacts again for each row
++#define TG_NAMES	6
++static struct {
++	uint32_t id;
++	bool used;
++	char name[CODEPLUG_NAME_LEN + 1];
++} tg_names[TG_NAMES];
++static uint8_t tg_name_next;
++
++static const char *tg_name(uint32_t id)
++{
++	for (uint8_t k = 0; k < TG_NAMES; k++)
++		if (tg_names[k].used && tg_names[k].id == id)
++			return tg_names[k].name;
++	uint8_t k = tg_name_next;
++	tg_name_next = (uint8_t)((tg_name_next + 1u) % TG_NAMES);
++	tg_names[k].id = id;
++	tg_names[k].used = true;
++	if (!ui_contact_name(id, true, tg_names[k].name))
++		tg_names[k].name[0] = '\0';
++	return tg_names[k].name;
++}
++
++// Where a call went, on Home's list: the talkgroup's name when the contacts have one, else "TG 91"; "PC 1234"
++static void sb_heard_dst(sbuf_t *b, uint32_t dst, bool group, const char *known)
++{
++	const char *n = group ? (known != NULL && known[0] ? known : tg_name(dst)) : "";
++	if (n[0]) {
++		sb_str(b, n);
++		return;
++	}
++	sb_str(b, group ? "TG " : "PC ");
++	sb_u32(b, dst, 1);
++}
++
+ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ {
+ 	const font_t *f = ui_layout.small;
+@@ -2756,10 +3098,9 @@ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+ 		else
+ 			sb_u32(&b, r->dst, 1);
+ 		sb_init(&b, right, sizeof right);
+-		sb_str(&b, r->group ? "TG " : "PC ");
+-		sb_u32(&b, r->dst, 1);
++		sb_heard_dst(&b, r->dst, r->group, NULL);
+ 		sb_chr(&b, ' ');
+-		sb_age(&b, s->now_ms - r->ms);
++		sb_age_short(&b, s->now_ms - r->ms);	// "8s": the room goes to the talkgroup's name
+ 		const font_t *row = f;
+ 		// Keep a received callsign whole; use the smaller font when a long
+ 		// portable call and its destination/age need more room.
+@@ -2802,13 +3143,12 @@ static void draw_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
+ 	sb_caller(&b, &d->last);
+ 	sb_init(&b, where, sizeof where);
+ 	if (d->last.group) {
+-		sb_str(&b, "TG ");
+-		sb_u32(&b, d->last.dst, 1);
++		sb_heard_dst(&b, d->last.dst, true, d->last.dst_name);
+ 	} else {
+ 		sb_str(&b, d->last.to_us ? TR(CALL_VALUE_TO_YOU, "To you") : TR(VALUE_PRIVATE, "Private"));
+ 	}
+ 	sb_chr(&b, ' ');
+-	sb_age(&b, s->now_ms - d->last_ms);
++	sb_age_short(&b, s->now_ms - d->last_ms);
+ 	if (ui_layout.activity_h >= 2 * sm->h) {
+ 		gfx_text_fit(sm, who, w, fit, sizeof fit);
+ 		gfx_text(sm, 0, y, fit, ui_col.fg);
+@@ -4239,6 +4579,39 @@ void ui_classic_recent_update(const radio_view_t *v, uint32_t now) { (void)v; (v
  void ui_classic_recent_reset(void) {}
  #endif
  
@@ -622,7 +725,7 @@ index 9c0a4a1..361cd74 100644
  static void draw_home(const radio_view_t *v, const ui_state_t *s)
  {
  #if CONFIG_DUAL_WATCH
-@@ -4295,6 +4635,7 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+@@ -4295,6 +4668,7 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
  		}
  #endif
  		draw_activity(v, s);
@@ -630,7 +733,7 @@ index 9c0a4a1..361cd74 100644
  	}
  	ui_draw_banner(s);
  	ui_draw_bottom(s, home_hint(v, s));
-@@ -5449,6 +5790,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
+@@ -5449,6 +5823,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
  	if (top + capacity < l->count)
  		gfx_fill(w - 3, bottom - 4, 3, 3, ui_col.priv);
  }
@@ -702,7 +805,7 @@ index 9c0a4a1..361cd74 100644
  #endif
  
  #include "factory_hub_art.inc"
-@@ -5512,6 +5918,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
+@@ -5512,6 +5951,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
  		ui_draw_bottom(s, l->hint);
  		return;
  	}
@@ -827,6 +930,15 @@ index 0ad613c..541d9e8 100644
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_STRIP:
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 0231f80..6a4db5e 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -268,3 +268,4 @@ bool ui_svc_ram_set(uint8_t id, int32_t value)
+ 
+ WEAK int32_t ui_svc_setting_get(uint8_t id) { return ui_svc_ram_get(id); }
+ WEAK bool ui_svc_setting_set(uint8_t id, int32_t value) { return ui_svc_ram_set(id, value); }
++WEAK bool ui_contact_name(uint32_t id, bool group, char *out) { (void)id; (void)group; out[0] = 0; return false; }
 diff --git a/core/ui/wtdw_icons.h b/core/ui/wtdw_icons.h
 new file mode 100644
 index 0000000..4972f06
