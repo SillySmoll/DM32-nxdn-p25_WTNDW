@@ -150,10 +150,10 @@ index e717187..684f0aa 100644
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 9c0a4a1..3349a1c 100644
+index 9c0a4a1..3e40088 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
-@@ -40,9 +40,20 @@ static uint8_t ui_theme;
+@@ -40,9 +40,26 @@ static uint8_t ui_theme;
  
  static uint8_t ui_accent;	// UI_ACCENT_*
  static bool ui_strip_fill;
@@ -169,12 +169,18 @@ index 9c0a4a1..3349a1c 100644
  
  #if CONFIG_UI_KAWAII
  #include "kawaii_photo.h"
++// The WTDW boot mark as a picture (13 KB of flash); 0 draws it as text, for builds with no room for it
++#ifndef CONFIG_WTDW_LOGO
++#define CONFIG_WTDW_LOGO	1
++#endif
++#if CONFIG_WTDW_LOGO
 +#include "wtdw_logo.h"
++#endif
 +#include "wtdw_icons.h"
  #define ROSE_PAPER RGB565(255, 240, 245)
  #define ROSE_CARD RGB565(255, 250, 252)
  #define ROSE_SOFT RGB565(255, 213, 229)
-@@ -64,6 +75,7 @@ void ui_visual_style_set(uint8_t style)
+@@ -64,6 +81,7 @@ void ui_visual_style_set(uint8_t style)
  	if (ui_style != style) {
  		ui_style = style;
  		ui_layout_init();
@@ -182,7 +188,7 @@ index 9c0a4a1..3349a1c 100644
  	}
  }
  
-@@ -78,6 +90,17 @@ static bool kawaii(void)
+@@ -78,6 +96,17 @@ static bool kawaii(void)
  		ui_style == UI_STYLE_PINK && ui_style_available();
  }
  
@@ -200,7 +206,7 @@ index 9c0a4a1..3349a1c 100644
  static bool centered_home(void)
  {
  	return ui_style == UI_STYLE_CENTERED && ui_style_available();
-@@ -165,9 +188,59 @@ static void kawaii_boot(const char *board_name, const char *version, const char
+@@ -165,9 +194,72 @@ static void kawaii_boot(const char *board_name, const char *version, const char
  	sb_str(&b, version);
  	kawaii_center(ui_layout.tiny, h - ui_layout.tiny->h - 2, foot, ROSE_INK);
  }
@@ -211,8 +217,12 @@ index 9c0a4a1..3349a1c 100644
 +{
 +	int w = gfx_width(), h = gfx_height();
 +	const ui_layout_t *L = &ui_layout;
++#if CONFIG_WTDW_LOGO
 +	int mw = WTDW_LOGO_W <= w - 8 ? WTDW_LOGO_W : w - 8;
 +	int mh = WTDW_LOGO_H * mw / WTDW_LOGO_W;
++#else
++	int mh = L->large->h + 4 + L->small->h;
++#endif
 +	int n_lines = (line1 != NULL && line1[0]) + (line2 != NULL && line2[0]);
 +	int gap = h >= 200 ? 10 : 4;
 +	int foot_y = h - L->tiny->h - 2;
@@ -220,8 +230,9 @@ index 9c0a4a1..3349a1c 100644
 +	int y = (foot_y - total) / 2;
 +	if (y < 0)
 +		y = 0;
-+	int x = (w - mw) / 2;
 +	gfx_clear(RGB565(0, 0, 0));
++#if CONFIG_WTDW_LOGO
++	int x = (w - mw) / 2;
 +	for (int py = 0; py < mh; py++) {
 +		unsigned sy = (unsigned)(py * WTDW_LOGO_H / mh);
 +		for (int px = 0; px < mw; px++) {
@@ -232,6 +243,14 @@ index 9c0a4a1..3349a1c 100644
 +				gfx_pixel(x + px, y + py, wtdw_logo_palette[c]);
 +		}
 +	}
++#else
++	// "WEST TN" large, white and cyan as on the logo, "DIGITAL WIRELESS" under it
++	int ww = gfx_text_width(L->large, "WEST "), tw = gfx_text_width(L->large, "TN");
++	int tx = (w - ww - tw) / 2;
++	gfx_text(L->large, tx, y, "WEST ", RGB565(255, 255, 255));
++	gfx_text(L->large, tx + ww, y, "TN", WTDW_CYAN);
++	kawaii_center(L->small, y + L->large->h + 4, "DIGITAL WIRELESS", WTDW_SILVER);
++#endif
 +	y += mh;
 +	if (n_lines) {
 +		y += gap;
@@ -260,7 +279,7 @@ index 9c0a4a1..3349a1c 100644
  #endif
  
  static const color_t acc[UI_ACCENT_COUNT] = {
-@@ -217,6 +290,12 @@ static void accent_apply(void)
+@@ -217,6 +309,12 @@ static void accent_apply(void)
  	};
  	uint8_t a = ui_accent < UI_ACCENT_COUNT ? ui_accent : UI_ACCENT_DEFAULT;
  	color_t c = acc[a];
@@ -273,7 +292,7 @@ index 9c0a4a1..3349a1c 100644
  	if (a == UI_ACCENT_DEFAULT && ui_theme == 2)
  		c = RGB565(255, 255, 255);	// high contrast has no gray: its default strip is white
  	ui_col.strip_bg = c;
-@@ -236,6 +315,103 @@ static void accent_apply(void)
+@@ -236,6 +334,103 @@ static void accent_apply(void)
  #endif
  }
  
@@ -377,7 +396,7 @@ index 9c0a4a1..3349a1c 100644
  void ui_theme_set(uint8_t theme)
  {
  	if (!CONFIG_UI_COLOR || theme >= UI_THEME_COUNT)
-@@ -313,7 +489,22 @@ void ui_theme_set(uint8_t theme)
+@@ -313,7 +508,22 @@ void ui_theme_set(uint8_t theme)
  		ui_col.priv = ROSE_ACCENT;
  	}
  #endif
@@ -400,7 +419,7 @@ index 9c0a4a1..3349a1c 100644
  }
  
  uint8_t ui_theme_get(void) { return ui_theme; }
-@@ -1374,6 +1565,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
+@@ -1374,6 +1584,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
  		kawaii_boot(board_name, version, line1, line2);
  		return;
  	}
@@ -411,7 +430,7 @@ index 9c0a4a1..3349a1c 100644
  #endif
  	int w = gfx_width(), h = gfx_height();
  	const ui_layout_t *L = &ui_layout;
-@@ -5449,6 +5644,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
+@@ -5449,6 +5663,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
  	if (top + capacity < l->count)
  		gfx_fill(w - 3, bottom - 4, 3, 3, ui_col.priv);
  }
@@ -483,7 +502,7 @@ index 9c0a4a1..3349a1c 100644
  #endif
  
  #include "factory_hub_art.inc"
-@@ -5512,6 +5772,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
+@@ -5512,6 +5791,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
  		ui_draw_bottom(s, l->hint);
  		return;
  	}

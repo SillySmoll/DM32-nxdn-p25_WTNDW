@@ -491,6 +491,9 @@ def main():
 	prepare(tree, dstar)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
+		# No room for the WTDW boot picture beside Phase 2 (7 KB over): the WTDW mark is drawn as text there
+		with open(tree / 'core' / 'config.h', 'a') as f:
+			f.write('\n#ifndef CONFIG_WTDW_LOGO\n#define CONFIG_WTDW_LOGO 0\n#endif\n')
 		if args.p25_phase2_calibration:
 			from p25_phase2_profiles import write_profiles
 			try:
