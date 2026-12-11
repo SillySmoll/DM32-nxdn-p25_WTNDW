@@ -248,6 +248,10 @@ jobs:
         run: |
           set -eu
           TAG="v$VERSION"
+          # WTDW: the release carries the full image alone (its .bin and .json); the mode presets stay in the artifact
+          mkdir -p release
+          cp "dist/rfoundry-dm32-$VERSION.bin" "dist/rfoundry-dm32-$VERSION.json" release/
+          (cd release && sha256sum "rfoundry-dm32-$VERSION.bin" "rfoundry-dm32-$VERSION.json" > SHA256SUMS)
           {
             echo "West Tennessee Digital Wireless (WTDW) build of NXDN-P25-DM32 for the Baofeng DM-32UV, from ${GITHUB_SHA::8}."
             echo
@@ -261,13 +265,13 @@ jobs:
             echo "The image has no AMBE codec; the flasher takes it from your own radio. Keep the recovery backup."
             echo
             echo '```'
-            cat dist/SHA256SUMS
+            cat release/SHA256SUMS
             echo '```'
           } > notes.md
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
               --title "${TITLE:-NXDN-P25-DM32 WTDW $VERSION}" --notes-file notes.md
           fi
 
