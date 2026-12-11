@@ -249,18 +249,16 @@ jobs:
           set -eu
           TAG="v$VERSION"
           {
-            git log -1 --format='%B' "$GITHUB_SHA"
+            echo "West Tennessee Digital Wireless (WTDW) build of NXDN-P25-DM32 for the Baofeng DM-32UV, from ${GITHUB_SHA::8}."
             echo
-            echo "---"
-            echo "Imagen sin códec AMBE para el Baofeng DM-32UV, compilada desde ${GITHUB_SHA::8}. El web flasher la instala sola"
-            echo "en unos minutos: https://donttellmeimcute.github.io/dm32-web-cps-flasher/ (toma el códec de tu propia radio)."
+            echo "Based on donttellmeimcute/DM32-nxdn-p25 (all its modes and fixes), with the WTDW visual style as the"
+            echo "default, the WTDW boot logo, the icon main menu, custom screen colors (Settings > Display), the antenna"
+            echo "signal icon (green RX bars, red TX waves), OUT OF RANGE on DMR Tier III / P25 trunked channels without"
+            echo "a control channel, and talkgroup names in Home's calls heard. No experimental P25 Phase 2 image."
             echo
-            echo "Incluye la imagen P25 Phase 2 experimental (-p25p2), disponible por defecto en el flasher, junto a los perfiles anteriores."
-            echo "Phase 2 recibe llamadas de grupo sin cifrar desde canales P25T; su TX requiere una compilación con calibración RF medida."
-            echo "La imagen Phase 2 conserva M17 y omite la repetición de llamadas DMR. La interoperabilidad RF sigue siendo experimental."
-            echo
-            echo "El firmware incluye TX de banco de 220 a 230 MHz mediante PTT manual en FM estrecha."
-            echo "Para medir la salida RF, conecta una carga ficticia de 50 Ω."
+            echo "Install: open the web flasher (https://donttellmeimcute.github.io/dm32-web-cps-flasher/), and at"
+            echo "Firmware to Install open Use my own firmware build and pick the .bin and its .json from this release."
+            echo "The image has no AMBE codec; the flasher takes it from your own radio. Keep the recovery backup."
             echo
             echo '```'
             cat dist/SHA256SUMS
@@ -270,18 +268,8 @@ jobs:
             gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
-              --title "${TITLE:-NXDN-P25-DM32 $VERSION}" --notes-file notes.md
+              --title "${TITLE:-NXDN-P25-DM32 WTDW $VERSION}" --notes-file notes.md
           fi
 
-      # Optional: with a token that may run workflows in dm32-web-cps-flasher (secret FLASHER_TOKEN), the flasher
-      # updates right away; without it, its Sync firmware workflow finds the release on its next scheduled check
-      - name: Tell the web flasher
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.FLASHER_TOKEN }}
-        run: |
-          if [ -n "$GH_TOKEN" ]; then
-            gh workflow run sync-firmware.yml --repo donttellmeimcute/dm32-web-cps-flasher
-          else
-            echo "No FLASHER_TOKEN: the flasher picks the release up on its next scheduled check"
-          fi
+      # WTDW: this fork's releases are installed with the flasher's Use my own firmware build; it does not notify
+      # the upstream flasher
