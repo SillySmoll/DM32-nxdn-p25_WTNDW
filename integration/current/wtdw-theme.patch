@@ -446,7 +446,7 @@ index d5f0f23..933b529 100644
  void position_load(const settings_t *s);
  void position_get_cfg(position_cfg_t *c);
 diff --git a/core/radio/radio.h b/core/radio/radio.h
-index 7a42116..1fa1808 100644
+index 7a42116..038c894 100644
 --- a/core/radio/radio.h
 +++ b/core/radio/radio.h
 @@ -103,6 +103,8 @@ typedef struct {
@@ -478,8 +478,16 @@ index 7a42116..1fa1808 100644
  	bool ip_gw;		// off-net IP goes to the system's IP gateway (IPI), not the conventional off-net ID
  	bool ip_advised;	// the system took the radio's IP address at registration (6.4.11)
  	bool confirmed;
+@@ -549,6 +557,7 @@ typedef struct {
+ 	bool vox_keyed;		// TX keyed by VOX
+ 	bool vox_on;		// VOX listens on this channel (the settings' vox, the channel, an FM channel)
+ 	bool rx_sleeping;	// battery save: the receiver is off for now
++	bool loc_capture;	// Location capture is on (radio_settings_t.loc_capture): Home shows LOC
+ 	// Battery
+ 	uint8_t battery;	// radio_batt_t
+ 	uint8_t battery_pct;	// board.power->battery_pct(), 0 if unknown
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index e174d33..4660b3d 100644
+index e174d33..36d250e 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
 @@ -109,6 +109,26 @@ static void cw_cancel(radio_sm_t *sm);
@@ -894,12 +902,13 @@ index e174d33..4660b3d 100644
  	st->rs_scan_resume = s->scan_resume;
  	st->rs_scan_hold_s = s->scan_hold_s;
  	st->rs_scan_delay_ms = s->scan_delay_ms;
-@@ -9358,6 +9591,12 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+@@ -9358,6 +9591,13 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
  
  static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now_ms)
  {
 +#if CONFIG_DMR_USBD_RX
 +	bool capture_changed = s->loc_capture != sm->set.loc_capture;
++	sm->view.loc_capture = s->loc_capture;
 +	if (!s->tx_inhibit && !s->loc_capture) {
 +		t3_lip_restore(sm);
 +	}
@@ -907,7 +916,7 @@ index e174d33..4660b3d 100644
  #if CONFIG_DMR
  	bool reply_changed = s->reply_s != sm->set.reply_s || s->sfr_rx != sm->set.sfr_rx ||
  		s->talk_permit != sm->set.talk_permit;	// the permit hold (permit_before_key)
-@@ -9383,6 +9622,21 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
+@@ -9383,6 +9623,21 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
  	roam_set_cfg(&sm->roam, &rc);
  #endif
  	activity(sm, now_ms);
@@ -929,7 +938,15 @@ index e174d33..4660b3d 100644
  #if CONFIG_DMR
  	if (reply_changed && sm->dmr_running) {
  		dmr_configure(sm);	// the reply window, an SFR user's copies, the talk permit
-@@ -9644,6 +9898,9 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
+@@ -9592,6 +9847,7 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
+ 	sm->base_squelch = RADIO_SQUELCH_DEFAULT;
+ 	sm->view.squelch = RADIO_SQUELCH_DEFAULT;
+ 	settings_to_radio(&st, &sm->set);	// as saved (docs/spec/settings-store.md 3)
++	sm->view.loc_capture = sm->set.loc_capture;
+ #if CONFIG_DMR
+ 	sm->dmr_killed = (st.t3_kill & SETTINGS_T3_KILLED) != 0;	// a kill holds in a build without trunking too
+ 	sm->view.dmr.killed = sm->dmr_killed;
+@@ -9644,6 +9900,9 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
  	sm->view.dmr.codec = sm->codec;
  	sm->hs_power = default_power();
  	dmr_call_init(board.dmr);	// board.dmr NULL: DMR channels receive nothing and refuse PTT
@@ -939,7 +956,7 @@ index e174d33..4660b3d 100644
  	ambeVoiceInit(pcm_audio(), board.vocoder);
  #if CONFIG_DMR_REPLAY
  	ambeVoiceReplayInit(board.dmr_replay);
-@@ -10158,7 +10415,7 @@ static bool monitor_restore(void *ctx)
+@@ -10158,7 +10417,7 @@ static bool monitor_restore(void *ctx)
  {
  	radio_sm_t *sm = ctx;
  #if CONFIG_DMR
@@ -948,7 +965,7 @@ index e174d33..4660b3d 100644
  #if CONFIG_DMR_TRUNK
  	auto_t3_stop(sm);
  #endif
-@@ -10367,7 +10624,7 @@ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_prob
+@@ -10367,7 +10626,7 @@ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_prob
  	sm->hear_all_latch = profile && profile->channel_mode != RADIO_MODE_FM;
  	bool dmr = profile && profile->mode == MC_DMR;
  	sm->view.monitor_scan.dmr_control = MONITOR_DMR_NO_CONTROL;
@@ -957,7 +974,7 @@ index e174d33..4660b3d 100644
  	if (dmr) {
  		uint32_t slc, bad;
  		sm->monitor_slc_count = dmr_call_short_lc(&slc, &bad);
-@@ -11175,7 +11432,7 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11175,7 +11434,7 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
  		uint32_t elapsed = now_ms - sm->cw_rf_start_ms;
  		// A separate hard cap applies even when the ordinary channel TOT is disabled.
  		if (sm->view.state != RS_TX || sm->standby || sm->hotspot || sm->power_off_req ||
@@ -1109,7 +1126,7 @@ index 712171c..e66e8e4 100644
  		case ACT_VOLUME:
  			if (!(ui_svc_features() & UI_FEAT_VOLUME))
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index e717187..e741af5 100644
+index e717187..7318f80 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -92,6 +92,9 @@ extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen, ui_aprs_so
@@ -1279,7 +1296,7 @@ index e717187..e741af5 100644
 +#if CONFIG_DMR_REPLAY
 +	case UI_SET_DMR_REPLAY:
 +		// Recording keeps the coded voice and replay plays it through the codec: none, nothing to play (WTDW)
-+		return ui_svc_view.dmr.codec ? NULL : TR(WHY_NO_CODEC, "No codec: voice off");
++		return ui_view()->dmr.codec ? NULL : TR(WHY_NO_CODEC, "No codec: voice off");
 +#endif
  	case UI_SET_VOICE_PROMPTS:
  		return TR(WHY_VOICE_PROMPTS_NOT_IN_BUILD, "Voice prompts: not in this build");
@@ -1505,7 +1522,7 @@ index f6c06ca..5578013 100644
 +#endif
  #endif
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 9c0a4a1..b3e3fb7 100644
+index 9c0a4a1..b1b866d 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -40,9 +40,26 @@ static uint8_t ui_theme;
@@ -1944,7 +1961,7 @@ index 9c0a4a1..b3e3fb7 100644
  	}
 +#if CONFIG_DMR_USBD_RX
 +	// Location capture on: the radio listens for positions and won't transmit (WTDW Tools > Locations)
-+	if (ui_svc_setting_get(UI_SET_LOC_CAPTURE) && strip_fits(f, lx, rx, "LOC"))
++	if (v->loc_capture && strip_fits(f, lx, rx, "LOC"))	// from the view: a settings read costs the UI task 0.5 KB of stack
 +		lx = gfx_text(f, lx + f->w, ty, "LOC", swarn);
 +#endif
  #if CONFIG_DUAL_WATCH
@@ -3216,7 +3233,7 @@ index 3afd961..ef6c84d 100644
  	test_t3_ip_advice();
  	test_t3_supl();
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index ff1dd66..c478859 100644
+index ff1dd66..5bea1a8 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
 @@ -70,6 +70,7 @@
@@ -3227,7 +3244,30 @@ index ff1dd66..c478859 100644
  #include "ui_sim.h"
  #include <zlib.h>
  // The board is changed at run time here (display, key map): this file defines it writable, the UI sees it const
-@@ -2871,6 +2872,39 @@ static const ui_gps_sat_t sim_sats[] = {
+@@ -757,6 +758,8 @@ bool ui_svc_codeplug_answer(uint8_t answer)
+ // The settings past the stub's RAM table (UI_SET_RAM_COUNT): the firmware keeps them in the codeplug
+ // (ui_svc_storage.c); here they are plain values
+ static int32_t sim_late[UI_SET_COUNT - UI_SET_RAM_COUNT];
++static uint32_t serial;	// the view's change count (defined again with the view, below)
++static radio_view_t view;
+ 
+ #if CONFIG_DMR_REPLAY
+ static radio_view_t view;
+@@ -790,6 +793,13 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ #endif
+ 	if (id == UI_SET_VFO_SCAN_LOW || id == UI_SET_VFO_SCAN_HIGH)
+ 		return true;	// ui_svc_apply updates the radio-owned value
++#if CONFIG_DMR_USBD_RX
++	if (id == UI_SET_LOC_CAPTURE) {
++		view.loc_capture = value != 0;	// the radio view carries it: Home redraws LOC
++		serial++;
++	}
++#endif
++
+ 	if (id < UI_SET_RAM_COUNT || id >= UI_SET_COUNT)
+ 		return ui_svc_ram_set(id, value);
+ 	sim_late[id - UI_SET_RAM_COUNT] = value;
+@@ -2871,6 +2881,39 @@ static const ui_gps_sat_t sim_sats[] = {
  };
  #define SIM_SATS	(sizeof(sim_sats) / sizeof(sim_sats[0]))
  
@@ -3267,18 +3307,19 @@ index ff1dd66..c478859 100644
  bool ui_svc_position(ui_position_t *out)
  {
  	memset(out, 0, sizeof(*out));
-@@ -3045,6 +3079,10 @@ static void advance(uint32_t ms)
+@@ -3045,6 +3088,11 @@ static void advance(uint32_t ms)
  
  void sim_reset(const sim_geom_t *g, sim_map_t map)
  {
 +#if CONFIG_DMR_USBD_RX
 +	sim_locs = false;
 +	sim_late[UI_SET_LOC_CAPTURE - UI_SET_RAM_COUNT] = 0;
++	view.loc_capture = false;
 +#endif
  	emergency_on = false;
  	sim_foreign = sim_held = false;
  	disp.width = g->w;
-@@ -3178,12 +3216,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+@@ -3178,12 +3226,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
  	ui_svc_setting_set(UI_SET_HINTS, 1);
  	ui_svc_setting_set(UI_SET_LARGE_TEXT, 0);
  #if CONFIG_UI_KAWAII
@@ -3294,7 +3335,7 @@ index ff1dd66..c478859 100644
  	ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 0);
  	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
  	ui_svc_setting_set(UI_SET_TOT_S, 180);
-@@ -3930,6 +3970,12 @@ static bool run_token(char *t, char *err, size_t len)
+@@ -3930,6 +3980,12 @@ static bool run_token(char *t, char *err, size_t len)
  		serial++;
  		return true;
  	}
