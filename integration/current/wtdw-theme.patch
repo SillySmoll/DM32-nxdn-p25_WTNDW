@@ -21,7 +21,7 @@ index 1805681..fbf7db5 100644
  
  #endif
 diff --git a/config/features.mk b/config/features.mk
-index 1114f63..a1ee10b 100644
+index 1114f63..aeb81f6 100644
 --- a/config/features.mk
 +++ b/config/features.mk
 @@ -51,6 +51,9 @@ CONFIG_DMR_ROAMING ?= $(CONFIG_DMR)
@@ -30,7 +30,7 @@ index 1114f63..a1ee10b 100644
  CONFIG_DMR_TRUNK ?= $(CONFIG_DMR)
 +# Tier III USBD location reports (WTDW: Tools > Locations): requests heard on the control channel, replies heard on
 +# the input through VFO B or a receive-only channel, and LRRP reports heard on any DMR channel
-+CONFIG_DMR_USBD_RX ?= $(if $(and $(filter y,$(CONFIG_DMR_TRUNK)),$(filter y,$(CONFIG_VFO_DMR)),$(filter y,$(CONFIG_DUAL_WATCH))),y,n)
++CONFIG_DMR_USBD_RX ?= n	# WTDW: off in releases (Josh, 2026-12-15); y builds Tools > Locations
  # Tier III access: registration, call requests, answers to the control channel, ending calls. Off: a listen-only
  # trunking receiver (needs DMR_TRUNK)
  CONFIG_DMR_TRUNK_TX ?= $(CONFIG_DMR_TRUNK)
@@ -53,7 +53,7 @@ index 1114f63..a1ee10b 100644
  FEATURE_DEFS := $(foreach f,$(FEATURES) DMR_DATA_CORE POSITION AIR IMBE MBE,-DCONFIG_$(f)=$(if $(call feature_on,$(f)),1,0))
  
 diff --git a/core/config.h b/core/config.h
-index e709cc6..9aa633c 100644
+index e709cc6..eb8914f 100644
 --- a/core/config.h
 +++ b/core/config.h
 @@ -61,6 +61,9 @@
@@ -61,7 +61,7 @@ index e709cc6..9aa633c 100644
  #define CONFIG_DMR_TRUNK_TX		CONFIG_DMR_TRUNK
  #endif
 +#ifndef CONFIG_DMR_USBD_RX
-+#define CONFIG_DMR_USBD_RX		(CONFIG_DMR_TRUNK && CONFIG_VFO_DMR && CONFIG_DUAL_WATCH)
++#define CONFIG_DMR_USBD_RX		0	// WTDW: off in releases; 1 builds Tools > Locations
 +#endif
  #ifndef CONFIG_DMR_TRUNK_SUPL
  #define CONFIG_DMR_TRUNK_SUPL		CONFIG_DMR_TRUNK_TX
@@ -3012,10 +3012,10 @@ index 514180f..05affa8 100644
  #endif
  
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 3afd961..3452636 100644
+index 3afd961..3349fda 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -14468,6 +14468,261 @@ static void test_monitor_air(void)
+@@ -14468,6 +14468,263 @@ static void test_monitor_air(void)
  }
  #endif
  
@@ -3215,6 +3215,7 @@ index 3afd961..3452636 100644
 +
 +
 +
++#if CONFIG_DMR_USBD_RX
 +// WTDW Location capture: one switch makes a transmitting system listen only, refuses PTT, and hops to VFO B for the
 +// reply to a clear poll without TX inhibit; off puts the system back as it was set up
 +static void test_t3_loc_capture(void)
@@ -3273,11 +3274,12 @@ index 3afd961..3452636 100644
 +	settings.loc_capture = false;
 +	radio_sm_set_settings(&sm, &settings, now);
 +}
++#endif
 +
  int main(int argc, char **argv)
  {
  #if CONFIG_CW
-@@ -14557,6 +14812,12 @@ int main(int argc, char **argv)
+@@ -14557,6 +14814,12 @@ int main(int argc, char **argv)
  	test_t3_stun_kept();
  	test_t3_kill_kept();
  	test_t3_poll();
