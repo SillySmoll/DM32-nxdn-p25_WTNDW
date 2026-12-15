@@ -31,7 +31,7 @@ index 1114f63..a1ee10b 100644
  FEATURE_DEFS := $(foreach f,$(FEATURES) DMR_DATA_CORE POSITION AIR IMBE MBE,-DCONFIG_$(f)=$(if $(call feature_on,$(f)),1,0))
  
 diff --git a/core/config.h b/core/config.h
-index e709cc6..753172f 100644
+index e709cc6..9aa633c 100644
 --- a/core/config.h
 +++ b/core/config.h
 @@ -61,6 +61,9 @@
@@ -53,12 +53,14 @@ index e709cc6..753172f 100644
  #endif
  // ... and its host source: NMEA from a computer comes in through APRS's host link and debug link command only
  #define CONFIG_POSITION_HOST		CONFIG_APRS
-@@ -501,6 +504,9 @@
+@@ -501,6 +504,11 @@
  #if CONFIG_DMR_TRUNK_TX && !CONFIG_DMR_TRUNK
  #error "CONFIG_DMR_TRUNK_TX needs CONFIG_DMR_TRUNK"
  #endif
++// Without what it needs (a build that turns one off by hand), USBD reception is off too
 +#if CONFIG_DMR_USBD_RX && !(CONFIG_DMR_TRUNK && CONFIG_VFO_DMR && CONFIG_DUAL_WATCH && CONFIG_POSITION)
-+#error "CONFIG_DMR_USBD_RX needs CONFIG_DMR_TRUNK, CONFIG_VFO_DMR, CONFIG_DUAL_WATCH and CONFIG_POSITION"
++#undef CONFIG_DMR_USBD_RX
++#define CONFIG_DMR_USBD_RX		0
 +#endif
  #if CONFIG_DMR_TRUNK_SUPL && !CONFIG_DMR_TRUNK_TX
  #error "CONFIG_DMR_TRUNK_SUPL needs CONFIG_DMR_TRUNK_TX"
