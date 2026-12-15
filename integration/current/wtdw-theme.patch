@@ -1,3 +1,989 @@
+diff --git a/config/features.mk b/config/features.mk
+index 1114f63..a1ee10b 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -51,6 +51,9 @@ CONFIG_DMR_ROAMING ?= $(CONFIG_DMR)
+ # DMR Tier III trunking, the mobile station side: camp on a trunked system's control channel and follow its grants
+ # (needs DMR; core/dmr/trunk, docs/spec/dmr-trunking.md)
+ CONFIG_DMR_TRUNK ?= $(CONFIG_DMR)
++# Tier III USBD location reports (WTDW: Tools > Locations): requests heard on the control channel, replies heard on
++# the input through VFO B or a receive-only channel, and LRRP reports heard on any DMR channel
++CONFIG_DMR_USBD_RX ?= $(if $(and $(filter y,$(CONFIG_DMR_TRUNK)),$(filter y,$(CONFIG_VFO_DMR)),$(filter y,$(CONFIG_DUAL_WATCH))),y,n)
+ # Tier III access: registration, call requests, answers to the control channel, ending calls. Off: a listen-only
+ # trunking receiver (needs DMR_TRUNK)
+ CONFIG_DMR_TRUNK_TX ?= $(CONFIG_DMR_TRUNK)
+@@ -372,7 +375,7 @@ CONFIG_GPS_SKY ?= $(CONFIG_GPS)
+ CONFIG_GPS_UTM ?= $(CONFIG_GPS_SKY)
+ 
+ 
+-FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
++FEATURES := USB_SERIAL_REQUEST FM SUBTONE TONE_SCAN DMR DMR_CRC_DIAG DMR_PRIVACY DMR_TALKER_ALIAS DMR_GPS DMR_SMS DMR_TMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_ROAMING DMR_TRUNK DMR_USBD_RX DMR_TRUNK_TX DMR_TRUNK_SUPL DMR_TRUNK_GW VOICE_CAPTURE DMR_REPLAY DMR_IP_GATEWAY ZONE_SHARE DMR_UDP_COMPRESS NET_TCP NET_KISS NET_HTTP NET_HTTP_GZIP NET_WEBCTL NET_RIGCTL NET_APRSIS NET_USRP MDNS TFTP TFTP_IDDB IDDB_COMPACT DMR_CONTROL_STATION SNMP SFR SFR_DUALPATH_RX SFR_CWID TASK_STACKS \
+ 	USB HOSTLINK USB_NETWORK NET_PPP HOTSPOT HOTSPOT_SPLIT DEBUGLINK CPS_OPENFW CPS_FAST VFO VFO_FM VFO_DMR DIAG BACKLIGHT_TEST FONT_XL FONT_AA FONT_BIG LANG_ES LANG_IT LANG_FR LANG_ZH LANG_DEFAULT_ES LANG_DEFAULT_IT LANG_DEFAULT_FR LANG_DEFAULT_ZH UI_COLOR UI_SETTINGS STARTUP_PIN SCAN DUAL_WATCH BEEP DIGITAL_RX_TRIM FM_TX_TONES DTMF \
+ 	RX_EXT RX_EXT_ON AIR_AES VOX REF_TRIM BATTERY_SAVE VIBRATE GPS AUDIO_PROBE STUB_ENTRY NAND_STORAGE CRASH_LOG CRASH_SCREEN CRASH_REPORT WATCHDOG FAULT_TRACE AM_RX BCAST_FM SPLASH_IMAGE APRS APRS_AFSK APRS_DMR APRS_RX APRS_IGATE GPS_SKY GPS_UTM KEY_ASSIGN CHANNEL_LIST CHANNEL_EDIT ZONE_EDIT CONTACT_EDIT VOLUME_BAR P25 P25_TRUNK P25_DES NXDN NXDN_SCRAMBLER YSF M17 DSTAR AIR_RAW UI_KAWAII MDC1200
+ 
+@@ -649,7 +652,7 @@ endif
+ CONFIG_DMR_DATA_CORE := $(if $(strip $(foreach f,DMR_SMS DMR_ARS DMR_LRRP DMR_SIGNALING DMR_EMERGENCY DMR_IP_GATEWAY ZONE_SHARE CRASH_REPORT APRS_DMR,$(call feature_on,$(f)))),y,n)
+ 
+ # Derived: the position service (core/position) is built for the GPS and for everything that reports our position
+-CONFIG_POSITION := $(if $(strip $(foreach f,GPS APRS DMR_LRRP DMR_GPS,$(call feature_on,$(f)))),y,n)
++CONFIG_POSITION := $(if $(strip $(foreach f,GPS APRS DMR_LRRP DMR_GPS DMR_USBD_RX,$(call feature_on,$(f)))),y,n)
+ 
+ FEATURE_DEFS := $(foreach f,$(FEATURES) DMR_DATA_CORE POSITION AIR IMBE MBE,-DCONFIG_$(f)=$(if $(call feature_on,$(f)),1,0))
+ 
+diff --git a/core/config.h b/core/config.h
+index e709cc6..753172f 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -61,6 +61,9 @@
+ #ifndef CONFIG_DMR_TRUNK_TX
+ #define CONFIG_DMR_TRUNK_TX		CONFIG_DMR_TRUNK
+ #endif
++#ifndef CONFIG_DMR_USBD_RX
++#define CONFIG_DMR_USBD_RX		(CONFIG_DMR_TRUNK && CONFIG_VFO_DMR && CONFIG_DUAL_WATCH)
++#endif
+ #ifndef CONFIG_DMR_TRUNK_SUPL
+ #define CONFIG_DMR_TRUNK_SUPL		CONFIG_DMR_TRUNK_TX
+ #endif
+@@ -461,7 +464,7 @@
+ // The position service (core/position): the board GPS, a host's NMEA, the fixed position. Built for the GPS and for
+ // everything that reports our position (DMR GPS Info, LRRP, APRS), so each works without the others
+ #ifndef CONFIG_POSITION
+-#define CONFIG_POSITION			(CONFIG_GPS || CONFIG_APRS || CONFIG_DMR_LRRP || CONFIG_DMR_GPS)
++#define CONFIG_POSITION			(CONFIG_GPS || CONFIG_APRS || CONFIG_DMR_LRRP || CONFIG_DMR_GPS || CONFIG_DMR_USBD_RX)
+ #endif
+ // ... and its host source: NMEA from a computer comes in through APRS's host link and debug link command only
+ #define CONFIG_POSITION_HOST		CONFIG_APRS
+@@ -501,6 +504,9 @@
+ #if CONFIG_DMR_TRUNK_TX && !CONFIG_DMR_TRUNK
+ #error "CONFIG_DMR_TRUNK_TX needs CONFIG_DMR_TRUNK"
+ #endif
++#if CONFIG_DMR_USBD_RX && !(CONFIG_DMR_TRUNK && CONFIG_VFO_DMR && CONFIG_DUAL_WATCH && CONFIG_POSITION)
++#error "CONFIG_DMR_USBD_RX needs CONFIG_DMR_TRUNK, CONFIG_VFO_DMR, CONFIG_DUAL_WATCH and CONFIG_POSITION"
++#endif
+ #if CONFIG_DMR_TRUNK_SUPL && !CONFIG_DMR_TRUNK_TX
+ #error "CONFIG_DMR_TRUNK_SUPL needs CONFIG_DMR_TRUNK_TX"
+ #endif
+diff --git a/core/debuglink/debuglink_t3.c b/core/debuglink/debuglink_t3.c
+index 50113b7..cd6727e 100644
+--- a/core/debuglink/debuglink_t3.c
++++ b/core/debuglink/debuglink_t3.c
+@@ -457,6 +457,13 @@ static void t3_msg(const radio_t3_view_t *x, void *ctx)
+ {
+ 	dl_text_t *t = ctx;
+ 	uint32_t now = hal_millis();
++	dl_text(t, "t3.lip_polls=%u\nt3.lip_poll_dst=%u\nt3.lip_poll_slot=%u\nt3.lip_poll_age_ms=%d\nt3.lip_poll_delay=%u\n",
++		(unsigned)x->lip_polls, (unsigned)x->lip_poll_dst, x->lip_poll_slot,
++		x->lip_poll_dst != 0 ? (int)(now - x->lip_poll_ms) : -1, x->lip_poll_delay);
++#if CONFIG_DMR_USBD_RX
++	dl_text(t, "t3.lip_rx_hz=%u\nt3.lip_listens=%u\nt3.lip_replies=%u\nt3.lip_timeouts=%u\n",
++		(unsigned)x->lip_rx_hz, (unsigned)x->lip_listens, (unsigned)x->lip_replies, (unsigned)x->lip_timeouts);
++#endif
+ 	// The last status heard (6.6.6; age -1: none)
+ 	dl_text(t, "t3.st_count=%u\nt3.st_src=%u\nt3.st_dst=%u\nt3.st_group=%u\nt3.st_value=%u\nt3.st_age_ms=%d\n",
+ 		(unsigned)x->st_count, (unsigned)x->st_src, (unsigned)x->st_dst, x->st_group, x->st_value,
+diff --git a/core/dmr/call/dmr_call.c b/core/dmr/call/dmr_call.c
+index 4fb310d..b7e5d01 100644
+--- a/core/dmr/call/dmr_call.c
++++ b/core/dmr/call/dmr_call.c
+@@ -2676,8 +2676,12 @@ uint32_t dmr_call_ticks(int8_t *ts)
+ uint32_t dmr_call_short_lc(uint32_t *slc, uint32_t *bad)
+ {
+ 	uint32_t n = __atomic_load_n(&slc_good, __ATOMIC_ACQUIRE);
+-	*slc = __atomic_load_n(&slc_last, __ATOMIC_RELAXED);
+-	*bad = __atomic_load_n(&slc_bad, __ATOMIC_RELAXED);
++	if (slc != NULL) {
++		*slc = __atomic_load_n(&slc_last, __ATOMIC_RELAXED);
++	}
++	if (bad != NULL) {
++		*bad = __atomic_load_n(&slc_bad, __ATOMIC_RELAXED);
++	}
+ 	return n;
+ }
+ 
+diff --git a/core/dmr/call/dmr_call.h b/core/dmr/call/dmr_call.h
+index 8ef5027..8bb025b 100644
+--- a/core/dmr/call/dmr_call.h
++++ b/core/dmr/call/dmr_call.h
+@@ -391,6 +391,6 @@ uint32_t dmr_call_ticks(int8_t *ts);
+ uint8_t dmr_call_tick_at(uint32_t n, int8_t *ts);
+ // CACH short LCs with a good CRC-8 (B.3.7) since boot, which a count newer than the caller's last says has come; *slc
+ // the latest (28 bits), *bad those with a bad CRC. Only from modems that report them (DMR_EV_SHORT_LC)
+-uint32_t dmr_call_short_lc(uint32_t *slc, uint32_t *bad);
++uint32_t dmr_call_short_lc(uint32_t *slc, uint32_t *bad);	// either output can be NULL
+ 
+ #endif
+diff --git a/core/dmr/call/dmr_lc.c b/core/dmr/call/dmr_lc.c
+index 9e5b2a9..e0c55d3 100644
+--- a/core/dmr/call/dmr_lc.c
++++ b/core/dmr/call/dmr_lc.c
+@@ -556,6 +556,24 @@ bool dmr_gps_decode(const uint8_t lc[DMR_LC_BYTES], dmr_gps_t *g)
+ 	return true;
+ }
+ 
++#if CONFIG_DMR_USBD_RX
++bool dmr_usbd_lip_decode(const uint8_t pdu[12], int32_t *lat, int32_t *lon)
++{
++	// LIP service type 0 and reason 0 identify a short location reply to an immediate request.
++	if ((pdu[0] >> 4) != 0 || (pdu[8] & 7u) != 0 ||
++	    (dmr_crc_ccitt(pdu, 10) ^ 0x3333u) != ((uint32_t)pdu[10] << 8 | pdu[11])) {
++		return false;
++	}
++	uint32_t x = ((uint32_t)(pdu[0] & 3u) << 23) | ((uint32_t)pdu[1] << 15) |
++		     ((uint32_t)pdu[2] << 7) | (pdu[3] >> 1);
++	uint32_t y = ((uint32_t)(pdu[3] & 1u) << 23) | ((uint32_t)pdu[4] << 15) |
++		     ((uint32_t)pdu[5] << 7) | (pdu[6] >> 1);
++	*lon = gps_from_field(x, 3600000000LL, GPS_LON_BITS);
++	*lat = gps_from_field(y, 1800000000LL, GPS_LAT_BITS);
++	return true;
++}
++#endif
++
+ uint8_t dmr_gps_err_code(uint32_t meters)
+ {
+ 	uint32_t limit = 2;
+diff --git a/core/dmr/call/dmr_lc.h b/core/dmr/call/dmr_lc.h
+index 3ed0e41..e66b81b 100644
+--- a/core/dmr/call/dmr_lc.h
++++ b/core/dmr/call/dmr_lc.h
+@@ -21,6 +21,7 @@
+ 
+ #include <stdint.h>
+ #include <stdbool.h>
++#include "config.h"
+ 
+ #define DMR_LC_BYTES			9
+ #define DMR_LC_FULL_BYTES		12	// LC + RS(12,9) parity
+@@ -160,6 +161,10 @@ void dmr_gps_encode(const dmr_gps_t *g, uint8_t lc[DMR_LC_BYTES]);
+ // A GPS Info LC to a position: false when it isn't one (FLCO, FID) or carries 0, 0 (no fix)
+ bool dmr_gps_decode(const uint8_t lc[DMR_LC_BYTES], dmr_gps_t *g);
+ // The error code for an error in meters (0 = unknown)
++#if CONFIG_DMR_USBD_RX
++// A USBD short location reply (LIP, TS 102 361-4 6.6.11.3.2): false unless its CRC, service type and reason fit
++bool dmr_usbd_lip_decode(const uint8_t pdu[12], int32_t *lat, int32_t *lon);
++#endif
+ uint8_t dmr_gps_err_code(uint32_t meters);
+ // The upper bound in meters of an error code (0: unknown or over 200 km)
+ uint32_t dmr_gps_err_m(uint8_t code);
+diff --git a/core/dmr/dmrDataService.c b/core/dmr/dmrDataService.c
+index 6e906c0..1b82eee 100644
+--- a/core/dmr/dmrDataService.c
++++ b/core/dmr/dmrDataService.c
+@@ -2476,6 +2476,18 @@ static void handlePacket(const dmrDataPacket_t *packet)
+ 	{
+ 		env.position(packet->src, udp.payload, udp.length, now, env.ctx);
+ 	}
++#if CONFIG_DMR_LRRP
++	// A position report a radio sends its location server, heard whoever it is addressed to (WTDW Locations)
++	if (isUDP && (udp.srcPort == DMR_UDP_PORT_LRRP) && (packet->src != channel.ownId) && (env.lrrpHeard != NULL) &&
++			!(CONFIG_DMR_CONTROL_STATION && passthrough))
++	{
++		int32_t lat, lon;
++		if (lrrpDecodeHeardReport(udp.payload, udp.length, &lat, &lon))
++		{
++			env.lrrpHeard(packet->src, packet->dst, packet->group, lat, lon, now, env.ctx);
++		}
++	}
++#endif
+ 
+ 	if (!forUs)
+ 	{
+diff --git a/core/dmr/dmrDataService.h b/core/dmr/dmrDataService.h
+index c08d792..807ac9c 100644
+--- a/core/dmr/dmrDataService.h
++++ b/core/dmr/dmrDataService.h
+@@ -132,6 +132,9 @@ typedef struct
+ 	// An NMEA sentence heard on UDP DMR_UDP_PORT_NMEA, whoever it is addressed to (outside passthrough, not our own,
+ 	// DAID 0 or 2): a position report. The one hook called for packets not to us (may be NULL)
+ 	void (*position)(uint32_t src, const uint8_t *nmea, int length, uint32_t nowMs, void *ctx);
++	// An LRRP report (UDP 4001) another radio sent, whoever it went to: its position (1e-7 degree) and where it went.
++	// Called for packets not to us too (may be NULL; WTDW Locations)
++	void (*lrrpHeard)(uint32_t src, uint32_t dst, bool group, int32_t lat, int32_t lon, uint32_t nowMs, void *ctx);
+ 	// Our position for LRRP (docs/spec/position.md): false for none, and NULL for none ever. Only asked when the
+ 	// settings say hasGps
+ 	bool (*ownPosition)(lrrpPosition_t *position, uint32_t nowMs, void *ctx);
+diff --git a/core/dmr/dmrLrrp.c b/core/dmr/dmrLrrp.c
+index 4bb8a0c..ae64bee 100644
+--- a/core/dmr/dmrLrrp.c
++++ b/core/dmr/dmrLrrp.c
+@@ -290,10 +290,11 @@ static uint32_t read_u32(reader_t *r)
+ 	return v;
+ }
+ 
+-bool lrrpDecodeImmediateReport(const uint8_t *payload, int length, uint32_t id,
+-				       bool *fix, int32_t *lat, int32_t *lon)
++// any_id: a report to anyone's request (heard, not asked for), immediate or triggered; else our immediate one
++static bool decodeReport(const uint8_t *payload, int length, uint32_t id, bool any_id,
++			 bool *fix, int32_t *lat, int32_t *lon)
+ {
+-	if (length < 2 || payload[0] != DOC_IMMEDIATE_RESPONSE)
++	if (length < 2 || !(payload[0] == DOC_IMMEDIATE_RESPONSE || (any_id && payload[0] == DOC_TRIGGERED_REPORT)))
+ 		return false;
+ 	reader_t r = { .d = payload, .i = 1, .end = length };
+ 	uint32_t n = readUintvar(&r);
+@@ -303,11 +304,19 @@ bool lrrpDecodeImmediateReport(const uint8_t *payload, int length, uint32_t id,
+ 	bool matched = false, found = false, result_seen = false;
+ 	while (!r.error && r.i < r.end) {
+ 		switch (readByte(&r)) {
+-		case TOK_REQUEST_ID:
+-			if (matched || readUintvar(&r) != 4 || read_u32(&r) != id)
++		case TOK_REQUEST_ID: {
++			if (matched)
++				return false;
++			uint32_t n_id = readUintvar(&r);
++			if (any_id) {
++				for (uint32_t k = 0; k < n_id && !r.error; k++)
++					readByte(&r);
++			} else if (n_id != 4 || read_u32(&r) != id) {
+ 				return false;
++			}
+ 			matched = true;
+ 			break;
++		}
+ 		case TOK_RESULT:
+ 			if (result_seen)
+ 				return false;
+@@ -350,6 +359,18 @@ bool lrrpDecodeImmediateReport(const uint8_t *payload, int length, uint32_t id,
+ 	*lon = (int32_t)(signed_lon * INT64_C(3600000000) / INT64_C(4294967296));
+ 	return true;
+ }
++
++bool lrrpDecodeImmediateReport(const uint8_t *payload, int length, uint32_t id,
++				       bool *fix, int32_t *lat, int32_t *lon)
++{
++	return decodeReport(payload, length, id, false, fix, lat, lon);
++}
++
++bool lrrpDecodeHeardReport(const uint8_t *payload, int length, int32_t *lat, int32_t *lon)
++{
++	bool fix;
++	return decodeReport(payload, length, 0, true, &fix, lat, lon) && fix;
++}
+ #endif
+ 
+ // A coordinate in 1e-7 degree, as dmr_gps_range takes it: minutes10000 / 600000 degree is minutes10000 * 50 / 3 in
+diff --git a/core/dmr/dmrLrrp.h b/core/dmr/dmrLrrp.h
+index ba87b75..f8f0f4c 100644
+--- a/core/dmr/dmrLrrp.h
++++ b/core/dmr/dmrLrrp.h
+@@ -71,6 +71,8 @@ bool lrrpDecodeRequest(const uint8_t *payload, int length, lrrpRequest_t *reques
+ int lrrpBuildImmediateRequest(uint32_t id, uint8_t out[LRRP_MAX_DOCUMENT]);
+ bool lrrpDecodeImmediateReport(const uint8_t *payload, int length, uint32_t id,
+ 				       bool *fix, int32_t *lat, int32_t *lon);
++// Another radio's report heard on the air (immediate or triggered, to anyone's request): true with a fix
++bool lrrpDecodeHeardReport(const uint8_t *payload, int length, int32_t *lat, int32_t *lon);
+ #endif
+ 
+ // The answers, each returns the document's length (0 if it doesn't fit). position may be NULL (no fix): the answer
+diff --git a/core/dmr/trunk/t3_pdu.c b/core/dmr/trunk/t3_pdu.c
+index c3a1272..3a5a663 100644
+--- a/core/dmr/trunk/t3_pdu.c
++++ b/core/dmr/trunk/t3_pdu.c
+@@ -60,6 +60,16 @@ bool t3_crc_ok(const uint8_t pdu[T3_CSBK_BYTES], uint16_t mask)
+ 	return pdu[10] == (uint8_t)(crc >> 8) && pdu[11] == (uint8_t)crc;
+ }
+ 
++uint32_t t3_lip_poll(const uint8_t pdu[T3_CSBK_BYTES], uint8_t *delay)
++{
++	// Table 6.76: service type 0 and reserved bit 0. The target follows the six payload octets.
++	uint32_t dst = ((uint32_t)pdu[7] << 16) | ((uint32_t)pdu[8] << 8) | pdu[9];
++	if ((pdu[0] & 0xF1u) != 0 || dst == T3_ID_NULL || dst > T3_ID_USER_MAX || !t3_crc_ok(pdu, T3_CRC_MASK_USBD))
++		return 0;
++	*delay = (pdu[0] >> 2) & 3u;
++	return dst;
++}
++
+ void t3_crc_recover(uint8_t pdu[T3_CSBK_BYTES], uint16_t mask)
+ {
+ 	uint16_t received = (uint16_t)((pdu[10] << 8) | pdu[11]);
+diff --git a/core/dmr/trunk/t3_pdu.h b/core/dmr/trunk/t3_pdu.h
+index dfaf1c4..d70dd7b 100644
+--- a/core/dmr/trunk/t3_pdu.h
++++ b/core/dmr/trunk/t3_pdu.h
+@@ -20,6 +20,7 @@
+ #define T3_CRC_MASK_CSBK	0xA5A5u
+ #define T3_CRC_MASK_MBC_HDR	0xAAAAu
+ #define T3_CRC_MASK_DATA_HDR	0xCCCCu	// the UDT header (a data header)
++#define T3_CRC_MASK_USBD	0x3333u
+ 
+ // CSBK opcodes (Annex B.1)
+ #define T3_OP_C_ALOHA		25
+@@ -306,6 +307,9 @@ void t3_crc_append(uint8_t pdu[T3_CSBK_BYTES], uint16_t mask);
+ void t3_crc_recover(uint8_t pdu[T3_CSBK_BYTES], uint16_t mask);
+ bool t3_crc_ok(const uint8_t pdu[T3_CSBK_BYTES], uint16_t mask);
+ 
++// Destination of a valid downlink USBD short location request, or 0 for a different or invalid PDU.
++uint32_t t3_lip_poll(const uint8_t pdu[T3_CSBK_BYTES], uint8_t *delay);
++
+ // Parse a single-block CSBK or an MBC header (octets 0-9; the CRC is not checked here). False for an opcode this
+ // module doesn't decode (out->op, fid and raw are still filled)
+ bool t3_csbk_parse(const uint8_t pdu[T3_CSBK_BYTES], t3_csbk_t *out);
+diff --git a/core/input/keyassign.c b/core/input/keyassign.c
+index 4b76d18..9793ee9 100644
+--- a/core/input/keyassign.c
++++ b/core/input/keyassign.c
+@@ -27,6 +27,9 @@ static const uint8_t fn_action[KEYFN_COUNT] = {
+ #if CONFIG_YSF
+ 	[KEYFN_DGID_UP] = ACT_DGID_UP, [KEYFN_DGID_DOWN] = ACT_DGID_DOWN,
+ #endif
++#if CONFIG_DMR_USBD_RX
++	[KEYFN_LOC_CAPTURE] = ACT_LOC_CAPTURE,
++#endif
+ };
+ 
+ bool keyassign_allowed(uint8_t fn, bool hold)
+@@ -49,6 +52,10 @@ bool keyassign_allowed(uint8_t fn, bool hold)
+ #if !CONFIG_YSF
+ 	if (fn == KEYFN_DGID_UP || fn == KEYFN_DGID_DOWN)
+ 		return false;
++#endif
++#if !CONFIG_DMR_USBD_RX
++	if (fn == KEYFN_LOC_CAPTURE)
++		return false;
+ #endif
+ 	return hold ? fn != KEYFN_MONITOR && fn != KEYFN_TONE_BURST : fn != KEYFN_EMERGENCY;
+ }
+diff --git a/core/input/keyassign.h b/core/input/keyassign.h
+index 69b883e..10fd4b8 100644
+--- a/core/input/keyassign.h
++++ b/core/input/keyassign.h
+@@ -47,6 +47,7 @@ typedef enum {
+ 	KEYFN_MONITOR_TOGGLE,	// latch FM monitor or toggle digital monitor
+ 	KEYFN_DGID_UP,		// YSF: the next DG-ID, 0 to 99 round (CONFIG_YSF)
+ 	KEYFN_DGID_DOWN,	// YSF: the previous DG-ID (CONFIG_YSF)
++	KEYFN_LOC_CAPTURE,	// Location capture on / off (WTDW, CONFIG_DMR_USBD_RX)
+ 	KEYFN_COUNT
+ } keyfn_t;
+ 
+diff --git a/core/position/position.c b/core/position/position.c
+index 877d19b..7aaddfe 100644
+--- a/core/position/position.c
++++ b/core/position/position.c
+@@ -22,6 +22,10 @@ static void (*unlock_fn)(void) = nolock;
+ 
+ static struct {
+ 	position_cfg_t cfg;
++#if CONFIG_DMR_USBD_RX
++	position_usbd_t usbd[POSITION_USBD_HISTORY];
++	uint8_t usbd_count;
++#endif
+ #if CONFIG_POSITION_HOST
+ 	fix_t host;
+ #endif
+@@ -87,6 +91,43 @@ void position_init(void)
+ 	UNLOCK();
+ }
+ 
++#if CONFIG_DMR_USBD_RX
++void position_usbd_add(const position_usbd_t *report)
++{
++	LOCK();
++	uint8_t at = 0;
++	while (at < p.usbd_count) {
++		const position_usbd_t *entry = &p.usbd[at];
++		// Two units can share a hash. Collapse an unmatched repeat only when the coordinates also agree.
++		if (entry->unit == report->unit && (report->unit != 0 ||
++		    (entry->source_hash == report->source_hash && entry->lat == report->lat && entry->lon == report->lon))) {
++			break;
++		}
++		at++;
++	}
++	if (at == p.usbd_count && p.usbd_count < POSITION_USBD_HISTORY) {
++		p.usbd_count++;
++	}
++	if (at == POSITION_USBD_HISTORY) {
++		at--;
++	}
++	memmove(&p.usbd[1], &p.usbd[0], at * sizeof(p.usbd[0]));
++	p.usbd[0] = *report;
++	UNLOCK();
++}
++
++uint8_t position_usbd_history(uint16_t i, position_usbd_t *out)
++{
++	LOCK();
++	uint8_t count = p.usbd_count;
++	if (out != NULL && i < count) {
++		*out = p.usbd[i];
++	}
++	UNLOCK();
++	return count;
++}
++#endif
++
+ // The position settings sit in the settings store's APRS block (docs/spec/settings-store.md), where they were first
+ // kept, with a marker of their own: they are there without APRS, and a record APRS wrote before the marker existed
+ // still counts
+diff --git a/core/position/position.h b/core/position/position.h
+index d5f0f23..933b529 100644
+--- a/core/position/position.h
++++ b/core/position/position.h
+@@ -51,6 +51,27 @@ typedef struct {
+ void position_set_lock(void (*lock)(void), void (*unlock)(void));
+ // Start-up: no fix, the settings as defaults until position_load
+ void position_init(void);
++#if CONFIG_DMR_USBD_RX
++// Other radios' positions heard on the air (WTDW Locations): Tier III USBD short location replies (LIP, ETSI TS 102
++// 361-4 6.6.11.3) and LRRP reports (UDP 4001) heard on any DMR channel, whoever they were sent to
++#define POSITION_USBD_HISTORY 10u
++#define POSITION_RX_USBD	0u	// a USBD LIP reply on the control channel's input
++#define POSITION_RX_LRRP	1u	// an LRRP report in packet data on a DMR channel
++typedef struct {
++	uint32_t unit;		// 0 when a USBD reply was heard without its poll (source_hash names it)
++	uint32_t dst;		// LRRP: the ID or talkgroup the report went to, 0 unknown
++	int32_t lat, lon;	// 1e-7 degree
++	uint32_t heard_ms;
++	uint8_t source_hash;	// USBD: the reply's 8-bit hash of the unit (dmrShortLcHash)
++	uint8_t kind;		// POSITION_RX_*
++	bool group;		// LRRP: dst is a talkgroup
++} position_usbd_t;
++
++// The latest position per unit (an unmatched USBD repeat collapses when its hash and coordinates agree), newest
++// first. Read returns the total count; out may be NULL
++void position_usbd_add(const position_usbd_t *report);
++uint8_t position_usbd_history(uint16_t i, position_usbd_t *out);
++#endif
+ // The stored position settings (start-up, and when the settings were replaced)
+ void position_load(const settings_t *s);
+ void position_get_cfg(position_cfg_t *c);
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 7a42116..1fa1808 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -103,6 +103,8 @@ typedef struct {
+ 	uint16_t fm_roger_mdc_id;	// default FM MDC-1200 ID, also used by the MDC roger; 0 = unset
+ 	uint8_t fm_mdc_when;	// CODEPLUG_ANI_PRE / POST for FM without a channel ID
+ 	bool tx_inhibit;	// refuse every transmission
++	bool loc_capture;	// WTDW Tools > Locations > Location capture (CONFIG_DMR_USBD_RX): Tier III systems listen
++				// only and the radio refuses every transmission while it catches positions
+ 	// Scan (CONFIG_SCAN)
+ 	uint8_t scan_resume;	// scan_resume_t (radio/scan.h): 0 time, 1 carrier, 2 stop
+ 	uint8_t scan_hold_s;	// time mode: move on after this long on a signal
+@@ -307,6 +309,7 @@ typedef struct {
+ 	uint8_t state;		// t3_state_t
+ 	uint8_t reg;		// t3_reg_t
+ 	uint16_t polls, poll_fails;	// short data polls from the menus, and those refused or unanswered
++	uint32_t lip_poll_dst, lip_poll_ms;	// last downlink LIP request, destination 0 before the first
+ } radio_t3_brief_t;
+ 
+ // ... and all of it, for the debug link: radio_get_t3_view, one copy (the view itself is copied by every task)
+@@ -320,6 +323,11 @@ typedef struct {
+ 	uint8_t state;		// t3_state_t
+ 	uint8_t reg;		// t3_reg_t
+ 	uint16_t polls, poll_fails;	// as radio_t3_brief_t's: kept over a restart of the engine
++	uint32_t lip_polls, lip_poll_dst, lip_poll_ms;	// downlink USBD location requests heard on this system
++	uint8_t lip_poll_slot, lip_poll_delay;	// slot 0 if unknown, and the encoded response delay
++#if CONFIG_DMR_USBD_RX
++	uint32_t lip_rx_hz, lip_listens, lip_replies, lip_timeouts;
++#endif
+ 	bool ip_gw;		// off-net IP goes to the system's IP gateway (IPI), not the conventional off-net ID
+ 	bool ip_advised;	// the system took the radio's IP address at registration (6.4.11)
+ 	bool confirmed;
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index e174d33..4660b3d 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -109,6 +109,26 @@ static void cw_cancel(radio_sm_t *sm);
+ #if CONFIG_POSITION
+ #include "position/position.h"		// our position for DMR GPS Info and LRRP (docs/spec/position.md)
+ #endif
++#if CONFIG_DMR_USBD_RX
++#include "dmr/fec/dmrCach.h"		// dmrShortLcHash: a USBD reply names its sender by this hash
++#endif
++
++// The DMR receive tap while no Tier III system or monitor scan has it: with USBD reception, t3_tap still records the
++// position replies an RX only channel on a site's input hears
++#if CONFIG_DMR_USBD_RX
++static bool t3_tap(const dmr_burst_t *b, uint32_t now_ms, void *ctx);
++#define IDLE_RX_TAP		t3_tap
++#define IDLE_RX_TAP_CTX		sm
++#else
++#define IDLE_RX_TAP		NULL
++#define IDLE_RX_TAP_CTX		NULL
++#endif
++
++// Every transmission is refused with TX inhibit, and while Location capture listens for positions (WTDW)
++static inline bool tx_blocked(const radio_sm_t *sm)
++{
++	return sm->set.tx_inhibit || sm->set.loc_capture;
++}
+ 
+ static void ptt_release(radio_sm_t *sm, bool roger, uint32_t now_ms);
+ 
+@@ -1056,6 +1076,14 @@ static void satellite_apply_pending(radio_sm_t *sm, uint32_t now_ms);
+ 
+ static bool tune(radio_sm_t *sm, uint32_t now_ms)
+ {
++#if CONFIG_DMR_USBD_RX && CONFIG_DMR_TRUNK
++	// Any normal tune takes ownership of the receiver and cancels a GPS listen.
++	if (sm->t3_lip_hz != 0) {
++		sm->t3_ticks = dmr_call_ticks(NULL);
++		sm->t3_slc_n = dmr_call_short_lc(NULL, NULL);
++	}
++	sm->t3_lip_dst = sm->t3_lip_hz = radio_t3v.lip_rx_hz = 0;
++#endif
+ #if CONFIG_CW
+ 	if (sm->view.cw.active) {
+ 		cw_receive_stop(sm);
+@@ -1906,7 +1934,7 @@ static uint8_t tx_check(const radio_sm_t *sm)
+ #else
+ 	bool trunk = ch->kind == CODEPLUG_KIND_P25_TRUNK;
+ #endif
+-	if (sm->set.tx_inhibit || (!trunk && !tx_limit_allows(tx_hz))) {
++	if (tx_blocked(sm) || (!trunk && !tx_limit_allows(tx_hz))) {
+ 		return TXDENY_INHIBIT;		// the test TX limit denies PTT as the inhibit does
+ 	}
+ #if CONFIG_AM_RX
+@@ -2188,6 +2216,15 @@ static void dmr_configure(radio_sm_t *sm)
+ 	const channel_t *ch = &sm->view.ch;
+ 	dmr_call_config_t cfg;
+ 	dmr_call_config_default(&cfg);
++#if CONFIG_DMR_USBD_RX
++	if (sm->t3_lip_hz != 0) {
++		// Use mobile sync and both slots on the input. The logical channel stays on the TSCC.
++		cfg.cc = sm->t3_cc;
++		cfg.both_slots = true;
++		dmr_call_configure(&cfg);
++		return;
++	}
++#endif
+ #if CONFIG_DMR_CRC_DIAG
+ 	if (!sm->view.vfo && ch->kind == CODEPLUG_KIND_NONE) {
+ 		cfg.unchecked_voice = ch->dmr_crc_diag == CP_CRC_UNCHECKED;
+@@ -3459,6 +3496,18 @@ static bool data_channel_clear(uint32_t now_ms, void *ctx)
+ 	return dmr_call_channel_clear(now_ms);
+ }
+ 
++#if CONFIG_DMR_USBD_RX && CONFIG_DMR_LRRP
++// Another radio's LRRP report heard (dmrDataService): kept with the USBD positions for Tools > Locations
++static void data_lrrp_heard(uint32_t src, uint32_t dst, bool group, int32_t lat, int32_t lon, uint32_t now_ms,
++			    void *ctx)
++{
++	(void)ctx;
++	position_usbd_t report = { .unit = src, .dst = dst, .group = group, .lat = lat, .lon = lon, .heard_ms = now_ms,
++				   .kind = POSITION_RX_LRRP };
++	position_usbd_add(&report);
++}
++#endif
++
+ #if CONFIG_APRS_RX
+ // A DMR APRS position (an NMEA sentence on UDP 10110, docs/spec/aprs.md 8.2) into the station list, as a GPS Info is
+ static void data_position(uint32_t src, const uint8_t *nmea, int length, uint32_t now_ms, void *ctx)
+@@ -3661,6 +3710,9 @@ static void data_init(radio_sm_t *sm)
+ #if CONFIG_DMR_LRRP
+ 	env.ownPosition = data_own_position;
+ #endif
++#if CONFIG_DMR_USBD_RX && CONFIG_DMR_LRRP
++	env.lrrpHeard = data_lrrp_heard;
++#endif
+ #if CONFIG_DMR_IP_GATEWAY
+ 	env.packet = hostlink_net_air_packet;
+ 	hostlink_net_air_start();
+@@ -3863,6 +3915,128 @@ static void t3_retune(radio_sm_t *sm, const t3_chan_t *c, uint8_t slot, uint32_t
+ 	}
+ }
+ 
++#if CONFIG_DMR_USBD_RX
++// TS 102 361-4 table 6.75. The aligned and offset windows overlap once receive timestamps are allowed 20 ms.
++#define T3_LIP_REPLY_MIN_MS	38u
++#define T3_LIP_REPLY_MAX_MS	108u
++#define T3_LIP_DELAY_MS		60u
++
++// Listening for replies is on with Location capture, or as the patch first had it: TX inhibit on a listen-only system
++static bool t3_lip_ready(const radio_sm_t *sm)
++{
++	return sm->t3_on && sm->dmr_running && tx_blocked(sm) &&
++	       (t3s.cfg.opts & T3_OPT_LISTEN_ONLY) != 0 && !sm->ptt && !sm->hotspot &&
++	       !sm->t3_rx_off && !sm->t3_tune_held && dmr_call_view()->phase == DMR_CALL_PHASE_IDLE &&
++	       t3m.state == T3_CAMPED && t3m.confirmed && t3m.tuned.rx_hz == t3m.tscc.rx_hz &&
++	       sm->view.ch.rx_hz == t3m.tscc.rx_hz;
++}
++
++static uint32_t t3_lip_uplink(const radio_sm_t *sm)
++{
++	// VFO B can be configured independently of the stored Tier III channel.
++	const channel_t *v = sm->vfo_idx == 1u ? &sm->vfo_ch : &sm->vfo_other.ch;
++	bool seeded = sm->vfo_idx == 1u ? sm->vfo_seeded : sm->vfo_other.seeded;
++	if (!seeded || v->mode != RADIO_MODE_DMR || v->rx_hz == sm->view.ch.rx_hz ||
++	    radio_listen_band(v->rx_hz) || !board_in_band(v->rx_hz, false)) {
++		return 0;
++	}
++	return v->rx_hz;
++}
++
++static void t3_lip_tune(radio_sm_t *sm, uint32_t hz)
++{
++	static const subtone_t no_tone = { TONE_NONE, 0 };
++	board.radio->rx(hz, (radio_bw_t)sm->view.ch.bw, &no_tone);
++	dmr_configure(sm);
++	board.dmr->rx_restart();
++	sm->dmr_rx_hz = hz;
++}
++
++static void t3_lip_restore(radio_sm_t *sm)
++{
++	sm->t3_lip_dst = 0;
++	if (sm->t3_lip_hz != 0) {
++		sm->t3_lip_hz = radio_t3v.lip_rx_hz = 0;
++		t3_lip_tune(sm, sm->view.ch.rx_hz);
++		// Skip the input's slot ticks and short LC when the Tier III engine resumes.
++		sm->t3_ticks = dmr_call_ticks(NULL);
++		sm->t3_slc_n = dmr_call_short_lc(NULL, NULL);
++		memset(sm->t3_at, 0, sizeof(sm->t3_at));
++	}
++}
++
++static bool t3_lip_expired(const radio_sm_t *sm, uint32_t now_ms)
++{
++	return now_ms - sm->t3_lip_ms > T3_LIP_REPLY_MAX_MS + T3_LIP_DELAY_MS * sm->t3_lip_delay;
++}
++
++static void t3_lip_arm(radio_sm_t *sm, uint32_t dst, uint8_t delay, uint32_t now_ms)
++{
++	if (!t3_lip_ready(sm)) {
++		return;
++	}
++	if (sm->t3_lip_dst == 0) {
++		sm->t3_lip_dst = dst;
++		sm->t3_lip_ms = now_ms;
++		sm->t3_lip_delay = delay;
++		sm->t3_lip_ambiguous = false;
++	} else if (dst != sm->t3_lip_dst && dmrShortLcHash(dst) == dmrShortLcHash(sm->t3_lip_dst)) {
++		sm->t3_lip_ambiguous = true;
++	}
++}
++
++static bool t3_lip_reply_burst(const dmr_burst_t *b)
++{
++	return b->kind == DMR_BURST_USBD && b->sync == DMR_SYNC_MS && b->len == T3_CSBK_BYTES;
++}
++
++static bool t3_lip_store(radio_sm_t *sm, const dmr_burst_t *b, uint32_t now_ms, uint32_t unit)
++{
++	position_usbd_t report = { .unit = unit, .heard_ms = now_ms, .source_hash = b->payload[9],
++				   .kind = POSITION_RX_USBD };
++	if (!dmr_usbd_lip_decode(b->payload, &report.lat, &report.lon)) {
++		return false;
++	}
++	position_usbd_add(&report);
++	changed(sm);
++	return true;
++}
++
++static void t3_lip_reply(radio_sm_t *sm, const dmr_burst_t *b, uint32_t now_ms)
++{
++	uint32_t dst = sm->t3_lip_dst;
++	if (dst == 0 || !t3_lip_ready(sm) || !t3_lip_reply_burst(b) || b->cc != sm->t3_cc ||
++	    b->payload[9] != dmrShortLcHash(dst) ||
++	    now_ms - sm->t3_lip_ms < T3_LIP_REPLY_MIN_MS + T3_LIP_DELAY_MS * sm->t3_lip_delay ||
++	    t3_lip_expired(sm, now_ms)) {
++		return;
++	}
++	if (t3_lip_store(sm, b, now_ms, dst)) {
++		radio_t3v.lip_replies++;
++		sm->t3_lip_dst = 0;
++	}
++}
++
++static void t3_lip_start(radio_sm_t *sm, uint32_t now_ms)
++{
++	if (sm->t3_lip_dst == 0) {
++		return;
++	}
++	uint32_t hz = t3_lip_uplink(sm);
++	if (hz == 0 || !t3_lip_ready(sm) || sm->t3_lip_ambiguous || t3_lip_expired(sm, now_ms)) {
++		sm->t3_lip_dst = 0;
++		return;
++	}
++	// Keep hearing voice grants until the same lead time the zero-delay case has before its first possible reply.
++	if (now_ms - sm->t3_lip_ms < T3_LIP_DELAY_MS * sm->t3_lip_delay) {
++		return;
++	}
++	sm->t3_lip_hz = radio_t3v.lip_rx_hz = hz;
++	t3_lip_tune(sm, hz);
++	radio_t3v.lip_listens++;
++}
++#endif
++
+ // Where the engine says. A burst list still with the stack (an answer before leaving a payload channel, 6.6.2.3.2.7)
+ // goes out first: a new slot or channel would drop it before its slot came
+ static void t3_tune(radio_sm_t *sm, const t3_act_t *a, uint32_t now_ms)
+@@ -3925,8 +4099,20 @@ static bool t3_tap(const dmr_burst_t *b, uint32_t now_ms, void *ctx)
+ {
+ 	radio_sm_t *sm = ctx;
+ 	if (!sm->t3_on) {
++#if CONFIG_DMR_USBD_RX
++		// A conventional input monitor has no downlink poll to supply the full unit ID.
++		if (sm->view.ch.rx_only && tx_blocked(sm) && !sm->t3_tagged && !sm->hotspot && t3_lip_reply_burst(b)) {
++			t3_lip_store(sm, b, now_ms, 0);
++		}
++#endif
+ 		return false;
+ 	}
++#if CONFIG_DMR_USBD_RX
++	if (sm->t3_lip_hz != 0) {
++		t3_lip_reply(sm, b, now_ms);
++		return true;
++	}
++#endif
+ 	uint8_t slot = (b->ts == 1 || b->ts == 2) ? (uint8_t)b->ts : 0;
+ 	// TV_Inactive measures signal quality (6.6.2.3.2.9 a): every burst with a sync counts, a hang's idles included
+ 	if (slot != 0) {
+@@ -3947,6 +4133,23 @@ static bool t3_tap(const dmr_burst_t *b, uint32_t now_ms, void *ctx)
+ 			}
+ 		}
+ 	}
++	if (b->kind == DMR_BURST_USBD && b->sync == DMR_SYNC_BS && b->len == T3_CSBK_BYTES &&
++	    t3m.confirmed && t3m.tuned.rx_hz == t3m.tscc.rx_hz) {
++		uint8_t delay;
++		uint32_t dst = t3_lip_poll(b->payload, &delay);
++		if (dst != 0) {
++			radio_t3v.lip_polls++;
++			radio_t3v.lip_poll_dst = dst;
++			radio_t3v.lip_poll_ms = now_ms;
++			radio_t3v.lip_poll_slot = slot;
++			radio_t3v.lip_poll_delay = delay;
++#if CONFIG_DMR_USBD_RX
++			if ((b->payload[0] & 2u) == 0) {	// clear contents only
++				t3_lip_arm(sm, dst, delay, now_ms);
++			}
++#endif
++		}
++	}
+ 	if (b->kind != DMR_BURST_CSBK && b->kind != DMR_BURST_MBC_HEADER && b->kind != DMR_BURST_MBC_CONT &&
+ 	    b->kind != DMR_BURST_DATA_HEADER && b->kind != DMR_BURST_RATE_12_DATA) {
+ 		return false;
+@@ -4324,6 +4527,9 @@ static void t3_monitor(radio_sm_t *sm)
+ // Start the engine on t3s
+ static void t3_begin(radio_sm_t *sm, uint32_t now_ms)
+ {
++#if CONFIG_DMR_USBD_RX
++	t3_lip_restore(sm);
++#endif
+ 	if (sm->t3_on) {
+ 		t3_ms_stop(&t3m);
+ 		sm->t3_on = false;
+@@ -4410,6 +4616,8 @@ void radio_sm_t3_brief(radio_sm_t *sm)
+ 	b->state = x->state;
+ 	b->reg = x->reg;
+ 	b->polls = x->polls;
++	b->lip_poll_dst = x->lip_poll_dst;
++	b->lip_poll_ms = x->lip_poll_ms;
+ 	b->poll_fails = x->poll_fails;
+ }
+ 
+@@ -4429,6 +4637,9 @@ static void t3_leave(radio_sm_t *sm)
+ 	if (!sm->t3_on) {
+ 		return;
+ 	}
++#if CONFIG_DMR_USBD_RX
++	t3_lip_restore(sm);
++#endif
+ 	t3_rx_sleep(sm, false, sm->t3_now);
+ 	t3_ms_stop(&t3m);
+ 	sm->t3_on = false;
+@@ -4444,7 +4655,7 @@ static void t3_leave(radio_sm_t *sm)
+ 		sm->t3_polling = false;
+ 		radio_t3v.poll_fails++;		// left before the answer
+ 	}
+-	dmr_call_set_rx_tap(NULL, NULL);
++	dmr_call_set_rx_tap(IDLE_RX_TAP, IDLE_RX_TAP_CTX);
+ 	t3_publish(sm);
+ }
+ 
+@@ -4475,7 +4686,8 @@ static bool t3_channel(radio_sm_t *sm, uint16_t number, const channel_t *ch)
+ 	radio_t3v.unavail = false;
+ 	sm->t3_tagged = true;
+ 	sm->t3_recheck = ch->accept_bad_crc;
+-	if (sm->t3_on && t3s.sys == ch->system && sm->t3_ch_rx == ch->rx_only && sm->t3_kv == codeplug_kv_serial()) {
++	bool rx_only = ch->rx_only || sm->set.loc_capture;	// Location capture listens only (WTDW)
++	if (sm->t3_on && t3s.sys == ch->system && sm->t3_ch_rx == rx_only && sm->t3_kv == codeplug_kv_serial()) {
+ 		// Another channel of the system running: the same TSCC, the new channel's talkgroups
+ 		uint8_t ntg = t3s.cfg.ntg;
+ 		t3_tg_t tg[T3_TG_MAX];
+@@ -4496,14 +4708,17 @@ static bool t3_channel(radio_sm_t *sm, uint16_t number, const channel_t *ch)
+ 		sm->t3_fb_number = 0;
+ 		return false;
+ 	}
+-	if (!ch->rx_only && !(t3s.cfg.opts & T3_OPT_LISTEN_ONLY) && t3s.cfg.own_id == 0 && sm->own_id == 0) {
++	if (!rx_only && !(t3s.cfg.opts & T3_OPT_LISTEN_ONLY) && t3s.cfg.own_id == 0 && sm->own_id == 0) {
+ 		radio_t3v.unavail = true;	// no ID to register with: the system's record nor the radio's
+ 		sm->t3_fb_number = 0;
+ 		return false;
+ 	}
+ 	sm->t3_kv = codeplug_kv_serial();
+-	sm->t3_ch_rx = ch->rx_only;
+-	if (ch->rx_only) {
++	sm->t3_ch_rx = rx_only;
++#if CONFIG_DMR_USBD_RX
++	sm->t3_lo_forced = sm->set.loc_capture && !ch->rx_only && !(t3s.cfg.opts & T3_OPT_LISTEN_ONLY);
++#endif
++	if (rx_only) {
+ 		// A receive-only channel never transmits (channel-modes.md 2.1): no registration from it either
+ 		t3s.cfg.opts |= T3_OPT_LISTEN_ONLY;
+ 	}
+@@ -4739,6 +4954,18 @@ static void t3_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	if (!sm->t3_on) {
+ 		return;
+ 	}
++#if CONFIG_DMR_USBD_RX
++	if (sm->t3_lip_hz != 0) {
++		bool expired = t3_lip_expired(sm, now_ms);
++		if (sm->t3_lip_dst == 0 || !t3_lip_ready(sm) || expired) {
++			if (sm->t3_lip_dst != 0 && expired) {
++				radio_t3v.lip_timeouts++;
++			}
++			t3_lip_restore(sm);
++		}
++		return;
++	}
++#endif
+ 	t3_monitor(sm);
+ 	uint32_t tc = dmr_call_ticks(NULL);
+ 	uint32_t n = tc - sm->t3_ticks;
+@@ -4858,6 +5085,9 @@ static void t3_tick(radio_sm_t *sm, uint32_t now_ms)
+ 	t3_sd_inbox(sm);
+ 	t3_poll_tick(sm);
+ 	t3_publish(sm);
++#if CONFIG_DMR_USBD_RX
++	t3_lip_start(sm, now_ms);
++#endif
+ }
+ #endif
+ 
+@@ -6586,7 +6816,7 @@ static bool aprs_can_start(const radio_sm_t *sm)
+ #endif
+ 	if (sm->aprs_phase != APRS_RF_OFF || sm->ptt || sm->hotspot || sm->view.vfo_am ||
+ 	    (sm->view.state != RS_IDLE && !(sm->view.state == RS_RX && bcast_listening(sm))) ||
+-	    sm->view.monitor || sm->power_off_req || sm->set.tx_inhibit || sm->batt.level == BATT_CRITICAL || board.afsk == NULL ||
++	    sm->view.monitor || sm->power_off_req || tx_blocked(sm) || sm->batt.level == BATT_CRITICAL || board.afsk == NULL ||
+ 	    board.afsk->tx_start == NULL) {
+ 		return false;
+ 	}
+@@ -7907,7 +8137,7 @@ static void p25t_burst(radio_sm_t *sm, const trunk_ops_t *tk, uint32_t hz)
+ 	static const subtone_t none = { TONE_NONE, 0 };
+ 	const radio_air_ops_t *o = air_ops(sm);
+ 
+-	if (sm->set.tx_inhibit || !p25t_tx_ok(hz) || board_hwopt_pending() != NULL || sm->batt.level == BATT_CRITICAL ||
++	if (tx_blocked(sm) || !p25t_tx_ok(hz) || board_hwopt_pending() != NULL || sm->batt.level == BATT_CRITICAL ||
+ 	    sm->view.ch.rx_only) {
+ 		tk->burst_drop();
+ 		return;
+@@ -8232,7 +8462,7 @@ static void ptt_down(radio_sm_t *sm, uint32_t now_ms)
+ 
+ 	uint8_t reason = tx_check(sm);
+ 	if (reason != TXDENY_NONE) {
+-		if (reason == TXDENY_INHIBIT && !sm->set.tx_inhibit) {
++		if (reason == TXDENY_INHIBIT && !tx_blocked(sm)) {
+ 			tx_limit_refused(radio_tx_frequency(&sm->view));	// counted here: tx_check is also a plain test elsewhere
+ 		}
+ 		sm->deny_rx = reason == TXDENY_BUSY && was_rx && sm->view.ch.mode == RADIO_MODE_FM;
+@@ -9278,6 +9508,7 @@ static void settings_to_radio(const settings_t *st, radio_settings_t *s)
+ 	s->fm_mdc_when = st->rs_fm_mdc_when <= (CODEPLUG_ANI_PRE | CODEPLUG_ANI_POST) ? st->rs_fm_mdc_when : 0;
+ 	s->dmr_roger = (st->rs_flags & SETTINGS_RS_DMR_ROGER) != 0;
+ 	s->tx_inhibit = (st->rs_flags & SETTINGS_RS_TX_INHIBIT) != 0;
++	s->loc_capture = CONFIG_DMR_USBD_RX && (st->wtdw_flags & SETTINGS_WTDW_LOC_CAPTURE) != 0;
+ 	s->scan_priority = (st->rs_flags & SETTINGS_RS_SCAN_PRIORITY) != 0;
+ 	s->scan_beep = (st->rs_flags & SETTINGS_RS_SCAN_BEEP) != 0;
+ 	s->key_beep = (st->rs_flags & SETTINGS_RS_KEY_BEEP) != 0;
+@@ -9314,6 +9545,8 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+ 				 (s->scan_beep ? SETTINGS_RS_SCAN_BEEP : 0) | (s->key_beep ? SETTINGS_RS_KEY_BEEP : 0) |
+ 				 (s->talk_permit ? 0 : SETTINGS_RS_NO_TALK_PERMIT) | SETTINGS_RS_SCAN_DWELL_SET |
+ 				 (s->dmr_roger ? SETTINGS_RS_DMR_ROGER : 0));
++	st->wtdw_flags = (uint8_t)((st->wtdw_flags & ~SETTINGS_WTDW_LOC_CAPTURE) |
++				   (s->loc_capture ? SETTINGS_WTDW_LOC_CAPTURE : 0));
+ 	st->rs_scan_resume = s->scan_resume;
+ 	st->rs_scan_hold_s = s->scan_hold_s;
+ 	st->rs_scan_delay_ms = s->scan_delay_ms;
+@@ -9358,6 +9591,12 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+ 
+ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now_ms)
+ {
++#if CONFIG_DMR_USBD_RX
++	bool capture_changed = s->loc_capture != sm->set.loc_capture;
++	if (!s->tx_inhibit && !s->loc_capture) {
++		t3_lip_restore(sm);
++	}
++#endif
+ #if CONFIG_DMR
+ 	bool reply_changed = s->reply_s != sm->set.reply_s || s->sfr_rx != sm->set.sfr_rx ||
+ 		s->talk_permit != sm->set.talk_permit;	// the permit hold (permit_before_key)
+@@ -9383,6 +9622,21 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
+ 	roam_set_cfg(&sm->roam, &rc);
+ #endif
+ 	activity(sm, now_ms);
++#if CONFIG_DMR_USBD_RX
++	if (capture_changed && (sm->t3_on || sm->t3_pending)) {
++		// The system in use starts again: listening only with capture on, as it was set up with it off
++		if (sm->set.loc_capture) {
++			sm->t3_lo_forced = (t3s.cfg.opts & T3_OPT_LISTEN_ONLY) == 0;
++			t3s.cfg.opts |= T3_OPT_LISTEN_ONLY;
++		} else if (sm->t3_lo_forced) {
++			sm->t3_lo_forced = false;
++			t3s.cfg.opts &= (uint16_t)~T3_OPT_LISTEN_ONLY;
++		}
++		if (sm->t3_on) {
++			t3_begin(sm, now_ms);
++		}
++	}
++#endif
+ #if CONFIG_DMR
+ 	if (reply_changed && sm->dmr_running) {
+ 		dmr_configure(sm);	// the reply window, an SFR user's copies, the talk permit
+@@ -9644,6 +9898,9 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
+ 	sm->view.dmr.codec = sm->codec;
+ 	sm->hs_power = default_power();
+ 	dmr_call_init(board.dmr);	// board.dmr NULL: DMR channels receive nothing and refuse PTT
++#if CONFIG_DMR_USBD_RX
++	dmr_call_set_rx_tap(t3_tap, sm);	// an RX only channel on a site's input catches USBD position replies
++#endif
+ 	ambeVoiceInit(pcm_audio(), board.vocoder);
+ #if CONFIG_DMR_REPLAY
+ 	ambeVoiceReplayInit(board.dmr_replay);
+@@ -10158,7 +10415,7 @@ static bool monitor_restore(void *ctx)
+ {
+ 	radio_sm_t *sm = ctx;
+ #if CONFIG_DMR
+-	dmr_call_set_rx_tap(NULL, NULL);
++	dmr_call_set_rx_tap(IDLE_RX_TAP, IDLE_RX_TAP_CTX);
+ #if CONFIG_DMR_TRUNK
+ 	auto_t3_stop(sm);
+ #endif
+@@ -10367,7 +10624,7 @@ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_prob
+ 	sm->hear_all_latch = profile && profile->channel_mode != RADIO_MODE_FM;
+ 	bool dmr = profile && profile->mode == MC_DMR;
+ 	sm->view.monitor_scan.dmr_control = MONITOR_DMR_NO_CONTROL;
+-	dmr_call_set_rx_tap(dmr ? monitor_control_burst : NULL, dmr ? sm : NULL);
++	dmr_call_set_rx_tap(dmr ? monitor_control_burst : IDLE_RX_TAP, dmr ? sm : IDLE_RX_TAP_CTX);
+ 	if (dmr) {
+ 		uint32_t slc, bad;
+ 		sm->monitor_slc_count = dmr_call_short_lc(&slc, &bad);
+@@ -11175,7 +11432,7 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		uint32_t elapsed = now_ms - sm->cw_rf_start_ms;
+ 		// A separate hard cap applies even when the ordinary channel TOT is disabled.
+ 		if (sm->view.state != RS_TX || sm->standby || sm->hotspot || sm->power_off_req ||
+-		    sm->set.tx_inhibit || sm->batt.level == BATT_CRITICAL ||
++		    tx_blocked(sm) || sm->batt.level == BATT_CRITICAL ||
+ 		    elapsed >= 120000u ||
+ 		    (sm->view.tot_s && elapsed >= (uint32_t)sm->view.tot_s * 1000u)) {
+ 			cw_rf_stop(sm, now_ms);
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index 4702672..479b73f 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -617,6 +617,13 @@ typedef struct {
+ 	uint32_t t3_probe_ms;		// on the fallback channel: when to look next; probing: until when
+ 	channel_t t3_fb_ch;
+ 	bool t3_both;			// on a control channel: both slots
++#if CONFIG_DMR_USBD_RX
++	uint32_t t3_lip_dst, t3_lip_ms;	// armed poll's ID and timestamp
++	uint32_t t3_lip_hz;		// actual uplink tune during the listen, zero on the control channel
++	uint8_t t3_lip_delay;		// encoded response delay
++	bool t3_lip_ambiguous;		// distinct IDs with the same hash observed before the retune
++	bool t3_lo_forced;		// Location capture made the system listen only (its setup transmits)
++#endif
+ 	bool t3_ptt_wait;		// PTT held on the TSCC: waiting for our grant
+ 	bool t3_als_keyed;		// keyed by an Ambient Listening call (6.6.2.6), not by the user
+ 	uint32_t t3_als_quiet_ms;	// unkeyed at T_ALS: the call ends once the terminator is out
 diff --git a/core/settings/settings.c b/core/settings/settings.c
 index fd7ba7f..1dde9d3 100644
 --- a/core/settings/settings.c
@@ -12,19 +998,30 @@ index fd7ba7f..1dde9d3 100644
  static settings_t live;			// under the quick lock
  static settings_t saved;		// what the newest record holds (or the defaults)
 diff --git a/core/settings/settings.h b/core/settings/settings.h
-index a15bbc2..8161d1a 100644
+index a15bbc2..b7ab014 100644
 --- a/core/settings/settings.h
 +++ b/core/settings/settings.h
-@@ -277,6 +277,9 @@ typedef struct {
+@@ -277,6 +277,10 @@ typedef struct {
  	uint8_t dstar_tx_eq;	// DSTAR_TX_EQ_*; was zero-filled reserved_fm_mdc (Normal)
  	uint8_t vfo_dmr_type[2];	// VFO_DMR_TYPE_*; older saves default to the legacy key type
  	int8_t digital_bass_db, digital_treble_db; // previously zero-filled padding
 +	// Settings > Display custom colors (appended: an older record reads 0, the theme's own): UI_COLOR_* indexes
 +	uint8_t ui_bg_color, ui_fg_color;
-+	uint8_t reserved_wtdw[2];	// zero; settings_t keeps a whole number of words
++	uint8_t wtdw_flags;		// SETTINGS_WTDW_* bits
++	uint8_t reserved_wtdw;		// zero; settings_t keeps a whole number of words
  } settings_t;
  
  // Pages: settings_t is stored as records of SETTINGS_PAGE_BYTES each (settings-store.md 2.1). Only the pages its size
+@@ -452,7 +456,8 @@ static inline void settings_set_tones_off(settings_t *s, uint8_t off)
+ #define SETTINGS_RS_NO_TALK_PERMIT	0x20u	// the talk permit tone off (0 = on, as before)
+ #define SETTINGS_ZONE_SCAN_FAST 21u
+ #define SETTINGS_RS_SCAN_DWELL_SET	0x40u	// dwell saved explicitly; old records migrate the legacy 150 ms default
+-#define SETTINGS_RS_DMR_ROGER		0x80u	// local DMR PTT release tone (off in older settings)
++#define SETTINGS_RS_DMR_ROGER		0x80u
++#define SETTINGS_WTDW_LOC_CAPTURE	0x01u	// Location capture on (radio_settings_t.loc_capture)	// local DMR PTT release tone (off in older settings)
+ // settings_t.rpt_beacon (taken with the roam_ fields)
+ #define SETTINGS_RPT_BEACON		0x01u	// our repeater roles key an idle beacon
+ #define SETTINGS_RPT_SFR_RX		0x06u	// an SFR user channel hears: 0 the repeat, 1 both (first), 2 both (dual-path RX)
 diff --git a/core/ui/fmt.c b/core/ui/fmt.c
 index c07f973..ef3fbfd 100644
 --- a/core/ui/fmt.c
@@ -71,7 +1068,7 @@ index e22b688..86133de 100644
  		ui_layout_init();
  		char line1[17], line2[17];
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index 712171c..944a001 100644
+index 712171c..e66e8e4 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
 @@ -2675,7 +2675,7 @@ void ui_app_init(void)
@@ -94,11 +1091,38 @@ index 712171c..944a001 100644
  	case UI_SET_STRIP:
  		ui_strip_set(v != 0);
  		break;
+@@ -3085,6 +3089,16 @@ void ui_app_key(const input_event_t *ev)
+ 			ui_toast(ui_st.label_first ? TR(SET_LABEL_TG_NAME_FIRST, "Talkgroup name first") :
+ 				TR(HOME_TOAST_TG_NUMBER_FIRST, "Talkgroup number first"));
+ 			return;
++#endif
++#if CONFIG_DMR_USBD_RX
++		case ACT_LOC_CAPTURE: {
++			// The same setting as Tools > Locations > Location capture (WTDW)
++			bool on = ui_svc_setting_get(UI_SET_LOC_CAPTURE) == 0;
++			ui_svc_setting_set(UI_SET_LOC_CAPTURE, on);
++			ui_toast(on ? TR(LOC_TOAST_CAPTURE_ON, "Location capture on") :
++				TR(LOC_TOAST_CAPTURE_OFF, "Location capture off"));
++			return;
++		}
+ #endif
+ 		case ACT_VOLUME:
+ 			if (!(ui_svc_features() & UI_FEAT_VOLUME))
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index e717187..684f0aa 100644
+index e717187..e741af5 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -134,6 +134,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
+@@ -92,6 +92,9 @@ extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen, ui_aprs_so
+ extern const ui_scr_def_t ui_fixed_pos_screen;	// ui_position.c
+ #endif
+ extern const ui_scr_def_t ui_gps_screen;	// ui_gps.c
++#if CONFIG_DMR_USBD_RX
++extern const ui_scr_def_t ui_locations_screen, ui_location_screen;	// ui_position.c
++#endif
+ #if CONFIG_SATELLITE_TLE
+ extern const ui_scr_def_t ui_satellite_screen;	// ui_satellite.c
+ extern const ui_scr_def_t ui_satellite_passes_screen;	// ui_satellite.c
+@@ -134,6 +137,7 @@ static void hub_item(uint16_t i, ui_item_t *it)
  	uint8_t e = hub_entry(i);
  	str_copy(it->label, sizeof it->label, tr(names[e]));
  	item_num(it, e);
@@ -106,7 +1130,58 @@ index e717187..684f0aa 100644
  	it->flags |= UI_ITEM_FACTORY_HUB;
  	sbuf_t b;
  	sb_init(&b, it->value, sizeof it->value);
-@@ -9058,9 +9059,11 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -7915,7 +7919,7 @@ static bool mixed_rx_start(void)
+ // Internal tool IDs stay independent of the shortcuts assigned to visible rows.
+ enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
+        T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW,
+-       T_SATELLITE, T_NXDN_CHMAP, T_COUNT };
++       T_SATELLITE, T_NXDN_CHMAP, T_LOCATIONS, T_COUNT };
+ 
+ // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
+ #if CONFIG_SCAN && CONFIG_UI_SETTINGS
+@@ -7961,6 +7965,8 @@ static bool tool_shown(uint16_t i)
+ #endif
+ 	if (i == T_VFO_SCAN_LOW || i == T_VFO_SCAN_HIGH || i == T_ZONE_SCAN)
+ 		return false;
++	if (i == T_LOCATIONS)
++		return CONFIG_DMR_USBD_RX;
+ 	return (i != T_DIAG || CONFIG_DIAG) && (i != T_BATTERY || board_volts() != BOARD_VOLTS_NONE) &&
+ 	       (i != T_RX_EXT || (CONFIG_RX_EXT && board.rx_ext_count != 0)) && i != T_ZONE_OFFER;
+ }
+@@ -8023,6 +8029,9 @@ static void tools_item(uint16_t row, ui_item_t *it)
+ #endif
+ #if UI_CHMAP
+ 		[T_NXDN_CHMAP] = TRN(CHMAP_TITLE, "Trunk table"),
++#endif
++#if CONFIG_DMR_USBD_RX
++		[T_LOCATIONS] = TRN(LOC_TITLE, "Locations"),
+ #endif
+ 	};
+ 	uint16_t i = tools_row(row);
+@@ -8069,6 +8078,12 @@ static void tools_item(uint16_t row, ui_item_t *it)
+ 		if (!CONFIG_SFR)
+ 			it->flags |= UI_ITEM_DIM;
+ 		break;
++#if CONFIG_DMR_USBD_RX
++	case T_LOCATIONS:
++		if (ui_svc_setting_get(UI_SET_LOC_CAPTURE))
++			sb_str(&b, TR(LOC_VALUE_CAPTURING, "Capture on"));
++		break;
++#endif
+ 	case T_BATTERY:
+ 		if (board_volts() == BOARD_VOLTS_SUPPLY) {
+ 			sb_volts(&b, ui_view()->supply_mv);
+@@ -8181,6 +8196,9 @@ static void tools_select(uint16_t row, bool hold)
+ 	case T_ZONE_OFFER: ui_push(SCR_OFFER, 0); break;
+ #if CONFIG_SATELLITE_TLE
+ 	case T_SATELLITE: ui_push(SCR_SATELLITE_PASSES, 0); break;
++#endif
++#if CONFIG_DMR_USBD_RX
++	case T_LOCATIONS: ui_push(SCR_LOCATIONS, 0); break;
+ #endif
+ 	default: break;
+ 	}
+@@ -9058,9 +9076,11 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
@@ -121,7 +1196,7 @@ index e717187..684f0aa 100644
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
  	UI_THEME_BLACK_ORANGE };
-@@ -9073,6 +9076,15 @@ static const tr_id_t n_theme[] = {
+@@ -9073,6 +9093,15 @@ static const tr_id_t n_theme[] = {
  	TRN(SET_VALUE_THEME_LIGHT, "Light"),
  	TRN(SET_VALUE_THEME_HIGH_CONTRAST, "High contrast"), TRN(SET_VALUE_THEME_NIGHT, "Night (red)"),
  	TRN(SET_VALUE_THEME_BLACK_ORANGE, "Black/orange") };
@@ -137,7 +1212,47 @@ index e717187..684f0aa 100644
  static const int16_t v_accent[] = { UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL,
  				     UI_ACCENT_BLUE, UI_ACCENT_PURPLE, UI_ACCENT_PINK };
  static const tr_id_t n_accent[] = { TRN(VALUE_DEFAULT, "Default"), TRN(SET_VALUE_ACCENT_RED, "Red"),
-@@ -9387,6 +9399,8 @@ static const set_item_t s_display[] = {
+@@ -9136,6 +9165,9 @@ static const int16_t v_keyfn_press[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_MONITO
+ #if CONFIG_YSF
+ 					 KEYFN_DGID_UP, KEYFN_DGID_DOWN,
+ #endif
++#if CONFIG_DMR_USBD_RX
++					 KEYFN_LOC_CAPTURE,
++#endif
+ };
+ static const tr_id_t n_keyfn_press[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN_VALUE_NOTHING, "Nothing"),
+ 	TRN(KEYFN_VALUE_MONITOR, "Monitor"), TRN(KEYFN_VALUE_TALK_TARGET, "Talk target"),
+@@ -9165,6 +9197,9 @@ static const tr_id_t n_keyfn_press[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYF
+ #if CONFIG_YSF
+ 					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
+ #endif
++#if CONFIG_DMR_USBD_RX
++					     TRN(KEYFN_VALUE_LOC_CAPTURE, "Location capture"),
++#endif
+ };
+ static const int16_t v_keyfn_hold[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_TALK_TARGET, KEYFN_POWER, KEYFN_ZONE_UP,
+ 					KEYFN_ZONE_DOWN, KEYFN_SCAN,
+@@ -9188,6 +9223,9 @@ static const int16_t v_keyfn_hold[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_TALK_TA
+ #if CONFIG_YSF
+ 					KEYFN_DGID_UP, KEYFN_DGID_DOWN,
+ #endif
++#if CONFIG_DMR_USBD_RX
++					KEYFN_LOC_CAPTURE,
++#endif
+ };
+ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN_VALUE_NOTHING, "Nothing"),
+ 	TRN(KEYFN_VALUE_TALK_TARGET, "Talk target"), TRN(KEYFN_VALUE_POWER_LEVEL, "Power level"),
+@@ -9216,6 +9254,9 @@ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN
+ #if CONFIG_YSF
+ 					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
+ #endif
++#if CONFIG_DMR_USBD_RX
++					     TRN(KEYFN_VALUE_LOC_CAPTURE, "Location capture"),
++#endif
+ };
+ #endif
+ static const int16_t v_updown[] = { 0, 1, 2 };
+@@ -9387,6 +9428,8 @@ static const set_item_t s_display[] = {
  	TOGGLE(TRN(SET_LABEL_HOME_ZONE, "Zone name on Home"), "display current zone name", UI_SET_HOME_ZONE),
  #if CONFIG_UI_COLOR
  	LIST(TRN(SET_LABEL_HOME_TEXT_COLOR, "Home text color"), "home foreground", UI_SET_HOME_TEXT_COLOR, v_accent, n_accent),
@@ -146,7 +1261,7 @@ index e717187..684f0aa 100644
  #endif
  #if CONFIG_DUAL_WATCH
  	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
-@@ -9823,6 +9837,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+@@ -9823,6 +9866,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
  		break;
  	case ST_LIST:
  #if CONFIG_UI_KAWAII
@@ -157,7 +1272,19 @@ index e717187..684f0aa 100644
  		if (s->id == UI_SET_THEME && v == 0 && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != 0) {
  			sb_str(&b, TR(SET_VALUE_THEME_DARK, "Dark"));
  			break;
-@@ -10028,14 +10046,22 @@ static const char *set_why_not(const set_item_t *s)
+@@ -9991,6 +10038,11 @@ static const char *set_why_not(const set_item_t *s)
+ 	if (s->type == ST_ACTION)
+ 		return NULL;
+ 	switch (s->id) {
++#if CONFIG_DMR_REPLAY
++	case UI_SET_DMR_REPLAY:
++		// Recording keeps the coded voice and replay plays it through the codec: none, nothing to play (WTDW)
++		return ui_svc_view.dmr.codec ? NULL : TR(WHY_NO_CODEC, "No codec: voice off");
++#endif
+ 	case UI_SET_VOICE_PROMPTS:
+ 		return TR(WHY_VOICE_PROMPTS_NOT_IN_BUILD, "Voice prompts: not in this build");
+ 	case UI_SET_TALK_PERMIT:
+@@ -10028,14 +10080,22 @@ static const char *set_why_not(const set_item_t *s)
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_HOME_TEXT_COLOR:
@@ -181,8 +1308,204 @@ index e717187..684f0aa 100644
  		return NULL;
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
+@@ -11132,6 +11192,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ 	[SCR_ABOUT] = &about_screen,
+ #if CONFIG_POSITION
+ 	[SCR_FIXED_POS] = &ui_fixed_pos_screen,
++#endif
++#if CONFIG_DMR_USBD_RX
++	[SCR_LOCATIONS] = &ui_locations_screen, [SCR_LOCATION] = &ui_location_screen,
+ #endif
+ 	[SCR_VOLUME] = &volume_screen, [SCR_LANGUAGE] = &lang_screen,
+ #if CONFIG_STARTUP_PIN
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 5ba9858..7f4d13f 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -87,6 +87,10 @@ typedef enum {
+ #endif
+ #if CONFIG_MONITOR_SCAN
+ 	SCR_AUTO_SITE,
++#endif
++#if CONFIG_DMR_USBD_RX
++	SCR_LOCATIONS,			// Tools > Locations: Location capture and the positions heard (WTDW)
++	SCR_LOCATION,			// one of them (arg = its row in the list)
+ #endif
+ 	SCR_COUNT
+ } ui_scr_t;
+diff --git a/core/ui/ui_position.c b/core/ui/ui_position.c
+index f6c06ca..5578013 100644
+--- a/core/ui/ui_position.c
++++ b/core/ui/ui_position.c
+@@ -169,4 +169,166 @@ const ui_scr_def_t ui_fixed_pos_screen = {
+ 	.hint = TRN(HINT_OK_CHANGE_BACK, "OK change  Back"),
+ 	.count = pos_count, .item = pos_item, .select = pos_select, .key = pos_key, .enter = pos_enter,
+ };
++
++#if CONFIG_DMR_USBD_RX
++// Tools > Locations (WTDW): Location capture, then the other radios' positions heard, newest first. Capture makes a
++// Tier III system listen only and blocks transmitting while it hops to VFO B for USBD replies; LRRP reports and an RX
++// only channel on a site's input are caught either way
++static position_usbd_t loc_sel;		// the entry the detail screen shows, as it was when opened
++
++// A distance in miles and a compass point: "0.3 mi NE", "12.4 mi S", "140 mi W"
++static void sb_range_mi(sbuf_t *b, uint32_t meters, uint16_t bearing)
++{
++	uint32_t tenths = (uint32_t)(((uint64_t)meters * 10u + 804u) / 1609u);	// 0.1 mi
++	if (tenths < 1000u) {
++		sb_u32(b, tenths / 10u, 1);
++		sb_chr(b, '.');
++		sb_u32(b, tenths % 10u, 1);
++	} else {
++		sb_u32(b, (tenths + 5u) / 10u, 1);
++	}
++	sb_str(b, " mi ");
++	sb_compass(b, bearing);
++}
++
++// Who sent it: the contact's name, else the DMR ID; an unmatched USBD reply by its hash
++static void loc_who(sbuf_t *b, const position_usbd_t *e)
++{
++	char name[40];
++	if (e->unit == 0) {
++		sb_str(b, TR(LOC_LABEL_HASH, "Hash "));
++		sb_hex(b, e->source_hash, 2);
++	} else if (ui_contact_name(e->unit, false, name) && name[0] != '\0') {
++		sb_str(b, name);
++	} else {
++		sb_u32(b, e->unit, 1);
++	}
++}
++
++static uint16_t loc_count(void) { return (uint16_t)(1u + ui_svc_usbd_history(0, NULL)); }
++
++static void loc_item(uint16_t i, ui_item_t *it)
++{
++	sbuf_t b;
++	if (i == 0) {
++		str_copy(it->label, sizeof it->label, TR(LOC_LABEL_CAPTURE, "Location capture"));
++		str_copy(it->value, sizeof it->value, ui_svc_setting_get(UI_SET_LOC_CAPTURE) ? TR(VALUE_ON, "On") :
++			 TR(VALUE_OFF, "Off"));
++		return;
++	}
++	position_usbd_t e;
++	if (i - 1u >= ui_svc_usbd_history(i - 1u, &e)) {
++		return;
++	}
++	sb_init(&b, it->label, sizeof it->label);
++	loc_who(&b, &e);
++	uint32_t m;
++	uint16_t deg;
++	if (ui_svc_loc_range(&e, &m, &deg)) {
++		// How far and which way: an alternate, so a narrow row drops it before the name (font.h)
++		sb_str(&b, TEXT_ALT_OPEN " ");
++		sb_range_mi(&b, m, deg);
++		sb_str(&b, TEXT_ALT_NEXT TEXT_ALT_CLOSE);
++	}
++	sb_init(&b, it->value, sizeof it->value);
++	sb_age_short(&b, ui_st.now_ms - e.heard_ms);
++	if (e.kind == POSITION_RX_LRRP) {
++		it->flags |= UI_ITEM_TEMP;	// heard as LRRP on a voice channel, not USBD on the control channel
++	}
++}
++
++static void loc_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (i == 0) {
++		bool on = ui_svc_setting_get(UI_SET_LOC_CAPTURE) == 0;
++		ui_svc_setting_set(UI_SET_LOC_CAPTURE, on);
++		ui_toast(on ? TR(LOC_TOAST_CAPTURE_ON, "Location capture on") :
++			TR(LOC_TOAST_CAPTURE_OFF, "Location capture off"));
++		return;
++	}
++	if (i - 1u < ui_svc_usbd_history(i - 1u, &loc_sel)) {
++		ui_push(SCR_LOCATION, i - 1u);
++	}
++}
++
++const ui_scr_def_t ui_locations_screen = {
++	.name = "locations", .flags = SF_LIST | SF_FIELD, .prefix = TRN(LOC_TITLE, "Locations"),
++	.hint = TRN(HINT_OK_CHANGE_BACK, "OK change  Back"),
++	.count = loc_count, .item = loc_item, .select = loc_select,
++};
++
++enum { LD_SOURCE, LD_ID, LD_RANGE, LD_HEARD, LD_LAT, LD_LON, LD_SENT_TO, LD_COUNT };
++
++static uint16_t locd_count(void) { return loc_sel.kind == POSITION_RX_LRRP && loc_sel.dst != 0 ? LD_COUNT : LD_SENT_TO; }
++
++static void locd_item(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t names[LD_COUNT] = { TRN(LOC_LABEL_SOURCE, "Source"), TRN(MYID_LABEL_DMR_ID, "DMR ID"),
++		TRN(LOC_LABEL_DISTANCE, "Distance"), TRN(LOC_LABEL_HEARD, "Heard"), TRN(POS_LABEL_LATITUDE, "Latitude"),
++		TRN(POS_LABEL_LONGITUDE, "Longitude"), TRN(LOC_LABEL_SENT_TO, "Sent to") };
++	const position_usbd_t *e = &loc_sel;
++	str_copy(it->label, sizeof it->label, tr(names[i]));
++	sbuf_t b;
++	sb_init(&b, it->value, sizeof it->value);
++	uint32_t m;
++	uint16_t deg;
++	switch (i) {
++	case LD_SOURCE:
++		sb_str(&b, e->kind == POSITION_RX_LRRP ? "LRRP" : e->unit != 0 ? "USBD (LIP)" : "USBD (input)");
++		break;
++	case LD_ID:
++		if (e->unit != 0) {
++			sb_u32(&b, e->unit, 1);
++		} else {
++			sb_str(&b, TR(LOC_LABEL_HASH, "Hash "));
++			sb_hex(&b, e->source_hash, 2);
++		}
++		break;
++	case LD_RANGE:
++		if (ui_svc_loc_range(e, &m, &deg))
++			sb_range_mi(&b, m, deg);
++		else
++			sb_str(&b, TR(LOC_VALUE_NO_FIX, "No own position"));
++		break;
++	case LD_HEARD:
++		sb_age_long(&b, ui_st.now_ms - e->heard_ms);
++		break;
++	case LD_LAT:
++		sb_coord(&b, e->lat, 'N', 'S');
++		break;
++	case LD_LON:
++		sb_coord(&b, e->lon, 'E', 'W');
++		break;
++	case LD_SENT_TO: {
++		char name[40];
++		sb_str(&b, e->group ? "TG " : "");
++		sb_u32(&b, e->dst, 1);
++		if (ui_contact_name(e->dst, e->group, name) && name[0] != '\0') {
++			sb_chr(&b, ' ');
++			sb_str(&b, name);
++		}
++		break;
++	}
++	default:
++		break;
++	}
++	it->flags |= UI_ITEM_INFO;
++}
++
++static const char *locd_title(void)
++{
++	static char t[40];
++	sbuf_t b;
++	sb_init(&b, t, sizeof t);
++	loc_who(&b, &loc_sel);
++	return t;
++}
++
++const ui_scr_def_t ui_location_screen = {
++	.name = "location", .flags = SF_LIST | SF_FIELD, .title = locd_title,
++	.hint = TRN(HINT_BACK, "Back"),
++	.count = locd_count, .item = locd_item,
++};
++#endif
+ #endif
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 9c0a4a1..6cf1319 100644
+index 9c0a4a1..b3e3fb7 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -40,9 +40,26 @@ static uint8_t ui_theme;
@@ -451,7 +1774,7 @@ index 9c0a4a1..6cf1319 100644
  }
  
  uint8_t ui_theme_get(void) { return ui_theme; }
-@@ -533,23 +743,101 @@ static uint8_t rssi_bars(int16_t dbm)
+@@ -533,23 +743,109 @@ static uint8_t rssi_bars(int16_t dbm)
  	return 0;
  }
  
@@ -463,16 +1786,11 @@ index 9c0a4a1..6cf1319 100644
 +// the signal strength while a call or carrier comes in (outlines alone otherwise), or while transmitting two red
 +// zigzag waves rising to the right in their place
 +#define SIG_RX_GREEN	RGB565(40, 205, 70)
-+#define SIG_RX_EDGE	RGB565(0, 90, 25)
++#define SIG_EDGE	RGB565(0, 0, 0)	// a black outline so the bars stand out on any background
 +#define SIG_TX_RED	RGB565(235, 30, 30)
 +
-+static void sig_dot(int x, int y, int t, color_t c)
-+{
-+	gfx_fill(x, y, t, t, c);
-+}
-+
-+// A line t pixels thick from (x0, y0) to (x1, y1)
-+static void sig_line(int x0, int y0, int x1, int y1, int t, color_t c)
++// One lit bar: black outline, colored inside; too small for an outline, solid color
++static void sig_bar(int x, int y, int w, int h, color_t c)
  {
 -    uint8_t lit = rssi_bars(dbm);
 -    if (w < 13 || h < 6) {
@@ -484,6 +1802,22 @@ index 9c0a4a1..6cf1319 100644
 -    gfx_pixel(x + 3, y + 1, fg);
 -    gfx_vline(x + 2, y + 2, h - 2, fg);
 -    gfx_icon_bars(x + 6, y, w - 6, h, 4, lit, on, off);
++	if (w >= 3 && h >= 3) {
++		gfx_fill(x, y, w, h, SIG_EDGE);
++		gfx_fill(x + 1, y + 1, w - 2, h - 2, c);
++	} else {
++		gfx_fill(x, y, w, h, c);
++	}
++}
++
++static void sig_dot(int x, int y, int t, color_t c)
++{
++	gfx_fill(x, y, t, t, c);
++}
++
++// A line t pixels thick from (x0, y0) to (x1, y1)
++static void sig_line(int x0, int y0, int x1, int y1, int t, color_t c)
++{
 +	int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
 +	int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
 +	int e = dx + dy;
@@ -515,8 +1849,8 @@ index 9c0a4a1..6cf1319 100644
 +	int a = h / 2 + 1 > 3 ? h / 2 + 1 : 3;	// the head: a solid corner pointing up and right
 +	for (int r = 0; r < a; r++)
 +		gfx_hline(x3 + t - a + r, y3 + r, a - r, c);
-+}
-+
+ }
+ 
 +// The width the icon takes for height h
 +// The antenna's width for height h: a smaller funnel on a short strip
 +static int sig_antenna_w(int h)
@@ -526,9 +1860,9 @@ index 9c0a4a1..6cf1319 100644
 +
 +static int sig_width(int h)
 +{
-+	return sig_antenna_w(h) + 2 + h + 2;
- }
- 
++	return sig_antenna_w(h) + 2 + h * 3 / 2 + 2;	// bars wide enough for a black outline round a green middle
++}
++
 +static __attribute__((noinline)) void signal_icon(int x, int y, int h, radio_state_t st, int16_t dbm, color_t fg,
 +						  color_t off)
 +{
@@ -543,31 +1877,28 @@ index 9c0a4a1..6cf1319 100644
 +	gfx_fill(x + (aw - stem) / 2, y + 2 + r, stem, h - 2 - r, fg);
 +	int bx = x + aw + 2, bw = sig_width(h) - aw - 2;
 +	if (st == RS_TX) {
-+		// Two steep waves, the lower one a little left of the upper, as a stack of rising zigzags
-+		int wh = (h - 1) / 2, ww = bw * 3 / 5;
-+		sig_wave(bx + bw - ww, y, ww, wh, 2, SIG_TX_RED);
++		// Two rising zigzags stacked straight up and down, the same width and lined up on the left
++		int wh = (h - 1) / 2, ww = (h + 2) * 4 / 5;
++		sig_wave(bx, y, ww, wh, 2, SIG_TX_RED);
 +		sig_wave(bx, y + h - wh, ww, wh, 2, SIG_TX_RED);
 +		return;
 +	}
 +	uint8_t lit = st == RS_RX ? rssi_bars(dbm) : 0;
 +	int step = bw / 4, w1 = step - 1 > 1 ? step - 1 : 1;
 +	for (int i = 0; i < 4; i++) {
-+		int bh = h * (i + 1) / 4, xx = bx + i * step, yy = y + h - bh;
-+		if (i < lit) {
-+			gfx_fill(xx, yy, w1, bh, w1 > 3 ? SIG_RX_EDGE : SIG_RX_GREEN);
-+			if (w1 > 3 && bh > 2)
-+				gfx_fill(xx + 1, yy + 1, w1 - 2, bh - 2, SIG_RX_GREEN);
-+		} else {
-+			gfx_rect(xx, yy, w1, bh, off);
-+		}
++		int bh = h * (i + 2) / 5, xx = bx + i * step, yy = y + h - bh;	// the shortest still tall enough to outline
++		if (i < lit)
++			sig_bar(xx, yy, w1, bh, SIG_RX_GREEN);
++		// an unlit bar is left as the background: nothing drawn with no signal
 +	}
++	(void)off;
 +}
 +
 +
  
  // The mode word: AM where an FM channel or the VFO is received in AM (the air band); a channel of another kind
  // (docs/spec/channel-modes.md) its kind's short name
-@@ -800,13 +1088,28 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+@@ -800,13 +1096,32 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
              else
                  gfx_icon_battery(rx, by, bw, bh, s->battery_pct, sfg, bc);
  		}
@@ -589,11 +1920,15 @@ index 9c0a4a1..6cf1319 100644
 +			rx -= sw + f->w / 2;
 +			signal_icon(rx, (ph - sh) / 2, sh, st, v->rssi_dbm, sfg, filled ? sfg : ui_col.dim);
 +		} else {	// short of room: the bars in their old footprint (green on a call, all red on TX), a thin antenna
-+			int sw = bh + 4;
++			int sw = w >= 240 ? bh * 3 / 2 + 4 : bh + 4;	// room for outlined bars, if the strip has it
 +			rx -= sw + f->w / 2;
 +			bool tx = st == RS_TX;
-+			gfx_icon_bars(rx, by - 1, sw, bh + 1, 4, tx ? 4 : st == RS_RX ? rssi_bars(v->rssi_dbm) : 0,
-+				      tx ? SIG_TX_RED : SIG_RX_GREEN, filled ? ui_col.idle : ui_col.line);
++			int lit = tx ? 4 : st == RS_RX ? rssi_bars(v->rssi_dbm) : 0, pitch = (sw + 1) / 4;
++			for (int i = 0; i < lit; i++) {	// lit bars only, outlined like the wide icon's
++				int h1 = (bh + 1) * (i + 2) / 5;
++				sig_bar(rx + i * pitch, by - 1 + bh + 1 - h1, pitch - 1 < 1 ? 1 : pitch - 1, h1,
++					tx ? SIG_TX_RED : SIG_RX_GREEN);
++			}
 +			if (w >= 200) {
 +				rx -= 4;
 +				gfx_hline(rx, by - 1, 3, sfg);
@@ -603,7 +1938,19 @@ index 9c0a4a1..6cf1319 100644
  	}
  	// Icons one cell high, drawn from lines: an envelope with the unread count, a padlock while the keys are locked
  	int ih = f->ascent - 2 < 5 ? 5 : f->ascent - 2, iy = ty + f->ascent - ih;
-@@ -1374,6 +1677,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
+@@ -876,6 +1191,11 @@ static int draw_top_as(const radio_view_t *v, radio_state_t st, const ui_state_t
+ 		else if (voice_clear)
+ 			lx = draw_clear_voice(f, lx + f->w / 2, ty, sfg);
+ 	}
++#if CONFIG_DMR_USBD_RX
++	// Location capture on: the radio listens for positions and won't transmit (WTDW Tools > Locations)
++	if (ui_svc_setting_get(UI_SET_LOC_CAPTURE) && strip_fits(f, lx, rx, "LOC"))
++		lx = gfx_text(f, lx + f->w, ty, "LOC", swarn);
++#endif
+ #if CONFIG_DUAL_WATCH
+ 	const char *dual = TR(TOP_CHIP_DUAL, "DUAL");
+ 	if (!strip_fits(f, lx, rx, dual))
+@@ -1374,6 +1694,10 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
  		kawaii_boot(board_name, version, line1, line2);
  		return;
  	}
@@ -614,7 +1961,7 @@ index 9c0a4a1..6cf1319 100644
  #endif
  	int w = gfx_width(), h = gfx_height();
  	const ui_layout_t *L = &ui_layout;
-@@ -2734,6 +3041,41 @@ static void recent_dmr_identity(sbuf_t *b, const ui_recent_t *r)
+@@ -2734,6 +3058,41 @@ static void recent_dmr_identity(sbuf_t *b, const ui_recent_t *r)
  	}
  }
  
@@ -656,7 +2003,7 @@ index 9c0a4a1..6cf1319 100644
  static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
  {
  	const font_t *f = ui_layout.small;
-@@ -2756,10 +3098,9 @@ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
+@@ -2756,10 +3115,9 @@ static int draw_dmr_recent(const radio_view_t *v, const ui_state_t *s, int y)
  		else
  			sb_u32(&b, r->dst, 1);
  		sb_init(&b, right, sizeof right);
@@ -669,7 +2016,7 @@ index 9c0a4a1..6cf1319 100644
  		const font_t *row = f;
  		// Keep a received callsign whole; use the smaller font when a long
  		// portable call and its destination/age need more room.
-@@ -2802,13 +3143,12 @@ static void draw_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
+@@ -2802,13 +3160,12 @@ static void draw_last_heard(const radio_view_t *v, const ui_state_t *s, int y)
  	sb_caller(&b, &d->last);
  	sb_init(&b, where, sizeof where);
  	if (d->last.group) {
@@ -685,7 +2032,7 @@ index 9c0a4a1..6cf1319 100644
  	if (ui_layout.activity_h >= 2 * sm->h) {
  		gfx_text_fit(sm, who, w, fit, sizeof fit);
  		gfx_text(sm, 0, y, fit, ui_col.fg);
-@@ -4239,6 +4579,39 @@ void ui_classic_recent_update(const radio_view_t *v, uint32_t now) { (void)v; (v
+@@ -4239,6 +4596,39 @@ void ui_classic_recent_update(const radio_view_t *v, uint32_t now) { (void)v; (v
  void ui_classic_recent_reset(void) {}
  #endif
  
@@ -725,7 +2072,7 @@ index 9c0a4a1..6cf1319 100644
  static void draw_home(const radio_view_t *v, const ui_state_t *s)
  {
  #if CONFIG_DUAL_WATCH
-@@ -4295,6 +4668,7 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
+@@ -4295,6 +4685,7 @@ static void draw_home(const radio_view_t *v, const ui_state_t *s)
  		}
  #endif
  		draw_activity(v, s);
@@ -733,7 +2080,7 @@ index 9c0a4a1..6cf1319 100644
  	}
  	ui_draw_banner(s);
  	ui_draw_bottom(s, home_hint(v, s));
-@@ -5449,6 +5823,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
+@@ -5449,6 +5840,71 @@ static void kawaii_grid(const ui_list_t *l, int y, int bottom)
  	if (top + capacity < l->count)
  		gfx_fill(w - 3, bottom - 4, 3, 3, ui_col.priv);
  }
@@ -805,7 +2152,7 @@ index 9c0a4a1..6cf1319 100644
  #endif
  
  #include "factory_hub_art.inc"
-@@ -5512,6 +5951,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
+@@ -5512,6 +5968,16 @@ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l
  		ui_draw_bottom(s, l->hint);
  		return;
  	}
@@ -849,16 +2196,40 @@ index e0bbe7d..dc13453 100644
  
  typedef struct {
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index b533699..475d635 100644
+index b533699..be13eac 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
-@@ -516,11 +516,21 @@ typedef enum {
+@@ -25,6 +25,9 @@
+ #if CONFIG_NXDN
+ #include "nxdn/nxdn_codeplug.h"
+ #endif
++#if CONFIG_DMR_USBD_RX
++#include "position/position.h"
++#endif
+ #if CONFIG_YSF
+ #include "ysf/ysf_codeplug.h"
+ #endif
+@@ -289,6 +292,12 @@ typedef struct {
+ 	uint32_t utc_date;	// GPS RMC ddmmyy, 0 unknown
+ } ui_position_t;
+ bool ui_svc_position(ui_position_t *out);	// false: no GPS on this radio (or off)
++#if CONFIG_DMR_USBD_RX
++// Other radios' positions heard (Tools > Locations), newest first: the count, and entry i in *out (out may be NULL);
++// and how far and which way one is from us (false: we have no position)
++uint8_t ui_svc_usbd_history(uint16_t i, position_usbd_t *out);
++bool ui_svc_loc_range(const position_usbd_t *p, uint32_t *m, uint16_t *deg);
++#endif
+ #if CONFIG_GPS && CONFIG_POSITION && CONFIG_SATELLITE_TLE
+ bool ui_svc_position_save_gps(void);	// save the current fresh board fix as the fixed-position fallback
+ #endif
+@@ -516,11 +525,22 @@ typedef enum {
  	UI_SET_DIGITAL_BASS, UI_SET_DIGITAL_TREBLE,
  	UI_SET_DSTAR_TX_EQ,
  	UI_SET_POS_YSF_CALLS,
 +	// Settings > Display, color screens: the screen's background and text colors over the theme's own (UI_COLOR_*,
 +	// 0 = the theme's); settings_t.ui_bg_color / ui_fg_color
 +	UI_SET_BG_COLOR, UI_SET_TEXT_COLOR,
++	UI_SET_LOC_CAPTURE,	// Tools > Locations > Location capture (radio_settings_t.loc_capture, CONFIG_DMR_USBD_RX)
  	UI_SET_COUNT
  } ui_setting_t;
  
@@ -876,8 +2247,63 @@ index b533699..475d635 100644
  
  // UI_SET_ACCENT values: the theme's own highlight (blue), or one of seven. Color displays only
  enum {
+diff --git a/core/ui/ui_svc_position.c b/core/ui/ui_svc_position.c
+index b1b507c..18285d3 100644
+--- a/core/ui/ui_svc_position.c
++++ b/core/ui/ui_svc_position.c
+@@ -3,6 +3,36 @@
+ // The UI's Position screen over core/position (ui_svc.h): the board GPS, whatever else is built. Without CONFIG_GPS
+ // the weak stand-ins answer "no GPS" (ui_svc_stub.c)
+ #include "config.h"
++#if CONFIG_DMR_USBD_RX
++#include "ui_svc.h"
++#include "hal_time.h"
++#if CONFIG_APRS
++#include "aprs/aprs_fmt.h"
++#endif
++
++uint8_t ui_svc_usbd_history(uint16_t i, position_usbd_t *out)
++{
++	return position_usbd_history(i, out);
++}
++
++bool ui_svc_loc_range(const position_usbd_t *p, uint32_t *m, uint16_t *deg)
++{
++#if CONFIG_APRS
++	int32_t lat, lon;
++	uint32_t err_m;
++	bool dmr_gps;
++	if (!position_now(&lat, &lon, &err_m, &dmr_gps, hal_millis())) {
++		return false;
++	}
++	*m = aprs_distance_m(lat, lon, p->lat, p->lon);
++	*deg = aprs_bearing_deg(lat, lon, p->lat, p->lon);
++	return true;
++#else
++	(void)p; (void)m; (void)deg;
++	return false;
++#endif
++}
++#endif
+ #if CONFIG_GPS
+ #include "ui_svc.h"
+ #include "position/position.h"
+diff --git a/core/ui/ui_svc_radio.c b/core/ui/ui_svc_radio.c
+index c1deea5..7eaffd2 100644
+--- a/core/ui/ui_svc_radio.c
++++ b/core/ui/ui_svc_radio.c
+@@ -694,6 +694,9 @@ void ui_svc_apply(uint8_t id, int32_t value)
+ 	case UI_SET_DMR_ROGER:
+ 		rs.dmr_roger = value != 0;
+ 		break;
++	case UI_SET_LOC_CAPTURE:
++		rs.loc_capture = CONFIG_DMR_USBD_RX && value != 0;
++		break;
+ 	case UI_SET_VFO_SCAN_LOW:
+ 		rs.scan_lo_hz = value > 0 ? (uint32_t)value : 0;
+ 		break;
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index 0ad613c..541d9e8 100644
+index 0ad613c..0da6789 100644
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
 @@ -320,7 +320,9 @@ int32_t ui_svc_setting_get(uint8_t id)
@@ -904,7 +2330,25 @@ index 0ad613c..541d9e8 100644
  	case UI_SET_THEME:
  		settings_read(&st);
  		return settings_theme(&st);
-@@ -586,7 +594,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+@@ -393,6 +401,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+ 	case UI_SET_DMR_ROGER:
+ 		radio_get_settings(&rs);
+ 		return rs.dmr_roger;
++	case UI_SET_LOC_CAPTURE:
++		radio_get_settings(&rs);
++		return rs.loc_capture;
+ 	case UI_SET_CALL_END_TONE:
+ 	case UI_SET_TOT_WARN_TONE:
+ 	case UI_SET_BATTERY_TONE:
+@@ -536,6 +547,7 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+ 	case UI_SET_ZONE_SCAN_DWELL:
+ 	case UI_SET_SCAN_DELAY_MS:
+ 	case UI_SET_DMR_ROGER:
++	case UI_SET_LOC_CAPTURE:
+ #if CONFIG_SFR
+ 	case UI_SET_SFR_RX:
+ #endif
+@@ -586,7 +598,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
  #if CONFIG_UI_KAWAII
  	case UI_SET_CLASSIC_STYLE:
  		st = settings_begin();
@@ -914,7 +2358,7 @@ index 0ad613c..541d9e8 100644
  		settings_end(hal_millis());
  		return true;
  	case UI_SET_HOME_NAME_FIRST:
-@@ -620,6 +629,15 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+@@ -620,6 +633,15 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
  		st->home_text_color = (uint8_t)clamp16(value, 0, UI_ACCENT_COUNT - 1);
  		settings_end(hal_millis());
  		return true;
@@ -931,10 +2375,25 @@ index 0ad613c..541d9e8 100644
  	case UI_SET_ACCENT:
  	case UI_SET_STRIP:
 diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
-index 0231f80..6a4db5e 100644
+index 0231f80..a5073e6 100644
 --- a/core/ui/ui_svc_stub.c
 +++ b/core/ui/ui_svc_stub.c
-@@ -268,3 +268,4 @@ bool ui_svc_ram_set(uint8_t id, int32_t value)
+@@ -138,6 +138,14 @@ WEAK bool ui_svc_call_alert(uint32_t id) { (void)id; return false; }
+ WEAK uint8_t ui_svc_ars_state(void) { return UI_ARS_OFF; }
+ 
+ WEAK bool ui_svc_position(ui_position_t *out) { (void)out; return false; }
++#if CONFIG_DMR_USBD_RX
++WEAK uint8_t ui_svc_usbd_history(uint16_t i, position_usbd_t *out) { (void)i; (void)out; return 0; }
++WEAK bool ui_svc_loc_range(const position_usbd_t *p, uint32_t *m, uint16_t *deg)
++{
++	(void)p; (void)m; (void)deg;
++	return false;
++}
++#endif
+ #if CONFIG_GPS && CONFIG_POSITION && CONFIG_SATELLITE_TLE
+ WEAK bool ui_svc_position_save_gps(void) { return false; }
+ #endif
+@@ -268,3 +276,4 @@ bool ui_svc_ram_set(uint8_t id, int32_t value)
  
  WEAK int32_t ui_svc_setting_get(uint8_t id) { return ui_svc_ram_get(id); }
  WEAK bool ui_svc_setting_set(uint8_t id, int32_t value) { return ui_svc_ram_set(id, value); }
@@ -1404,6 +2863,40 @@ index 9d1e7b8..e1fee60 100644
  a record with its own length, so `settings_t` grows by appending fields, and a short page fills the fields it has.
  
  | Rule | Why |
+diff --git a/drivers/modem/hrc7000/hrc7000_dmr.c b/drivers/modem/hrc7000/hrc7000_dmr.c
+index da25169..862fca9 100644
+--- a/drivers/modem/hrc7000/hrc7000_dmr.c
++++ b/drivers/modem/hrc7000/hrc7000_dmr.c
+@@ -105,7 +105,7 @@ void hrc7000_dmr_decode(uint32_t rti, hrc7000_rx_status_t *st)
+ 		st->pi = vb != 1 && st->crc_ok && st->pi;
+ 		return;
+ 	}
+-	if (sync_type != 2 || dt > DMR_BURST_RATE_1_DATA) {
++	if (sync_type != 2 || dt > DMR_BURST_USBD) {
+ 		st->kind = HRC7000_KIND_NONE;	// RC, EMB-only without a number, reserved types
+ 		st->crc_ok = false;
+ 		return;
+@@ -124,7 +124,7 @@ void hrc7000_dmr_decode(uint32_t rti, hrc7000_rx_status_t *st)
+ 	case DMR_BURST_IDLE:
+ 		st->crc_ok = (rti & RTI_GOLAY) == 0;
+ 		break;
+-	default:	// PI header, CSBK, MBC, data header
++	default:	// PI header, CSBK, MBC, data header, USBD
+ 		st->crc_ok = (rti & (RTI_CRC16 | RTI_GOLAY)) == 0;
+ 		break;
+ 	}
+diff --git a/hal/hal_input.h b/hal/hal_input.h
+index 7c026d9..be1a012 100644
+--- a/hal/hal_input.h
++++ b/hal/hal_input.h
+@@ -35,6 +35,7 @@ typedef enum {
+ 	ACT_MONITOR_TOGGLE,	// latch FM monitor or toggle digital monitor
+ 	ACT_DGID_UP,		// YSF: the next DG-ID (a side key function, CONFIG_YSF)
+ 	ACT_DGID_DOWN,		// YSF: the previous DG-ID
++	ACT_LOC_CAPTURE,	// Location capture on / off (WTDW Tools > Locations, CONFIG_DMR_USBD_RX)
+ 	ACT_COUNT
+ } input_action_t;
+ 
 diff --git a/tests/host/gfxTest.c b/tests/host/gfxTest.c
 index e72dd51..a040307 100644
 --- a/tests/host/gfxTest.c
@@ -1422,11 +2915,370 @@ index e72dd51..a040307 100644
  	ui_draw_home(&v, &s);
  	flushes = flushed_rows = 0;
  	gfx_flush();
+diff --git a/tests/host/hrc7000DmrTest.c b/tests/host/hrc7000DmrTest.c
+index e73da5a..1cd15fd 100644
+--- a/tests/host/hrc7000DmrTest.c
++++ b/tests/host/hrc7000DmrTest.c
+@@ -142,7 +142,7 @@ static void test_pure(void)
+ 	CHECK(s.kind == DMR_BURST_CSBK && s.sync == DMR_SYNC_TS1 && !s.crc_ok);
+ 	hrc7000_dmr_decode((rti(0, DMR_BURST_CSBK, 1, 0, 0, 0) & ~3u) | 1u, &s);		// RC sync: unusable
+ 	CHECK(s.kind == HRC7000_KIND_NONE);
+-	hrc7000_dmr_decode(rti(0, 0xB, 1, 0, 0, 0), &s);					// reserved type
++	hrc7000_dmr_decode(rti(0, 0xC, 1, 0, 0, 0), &s);					// reserved type
+ 	CHECK(s.kind == HRC7000_KIND_NONE);
+ 
+ 	// 0x08 + (n << 4) + LCSS (2.6). The user guide's example gives F as 0x50; the formula gives 0x58 (open item)
+diff --git a/tests/host/lrrpTest.c b/tests/host/lrrpTest.c
+index 514180f..05affa8 100644
+--- a/tests/host/lrrpTest.c
++++ b/tests/host/lrrpTest.c
+@@ -327,8 +327,17 @@ static void test_immediate_query(void)
+ 	CHECK(lon >= -988700200 && lon <= -988700180);
+ 	CHECK(!lrrpDecodeImmediateReport(wire, n, token + 1, &fix, &lat, &lon));
+ 	CHECK(!lrrpDecodeImmediateReport(wire, n - 1, token, &fix, &lat, &lon));
++	// Heard by a third radio (WTDW Locations): any request ID, immediate or triggered, only with a fix
++	n = lrrpBuildImmediateResponse(&req, &pos, wire);
++	lat = lon = 0;
++	CHECK(lrrpDecodeHeardReport(wire, n, &lat, &lon) && lat >= 194891510 && lat <= 194891530);
++	CHECK(!lrrpDecodeHeardReport(wire, n - 1, &lat, &lon));
++	static const uint8_t rid[] = { 1, 2, 3 };
++	n = lrrpBuildTriggeredReport(rid, sizeof rid, LRRP_WANT_ACCURACY, &pos, wire);
++	CHECK(lrrpDecodeHeardReport(wire, n, &lat, &lon) && lon >= -988700200 && lon <= -988700180);
+ 	n = lrrpBuildImmediateResponse(&req, NULL, wire);
+ 	CHECK(lrrpDecodeImmediateReport(wire, n, token, &fix, &lat, &lon) && !fix);
++	CHECK(!lrrpDecodeHeardReport(wire, n, &lat, &lon));
+ }
+ #endif
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 3afd961..ef6c84d 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -14468,6 +14468,247 @@ static void test_monitor_air(void)
+ }
+ #endif
+ 
++static void test_t3_lip_poll(void)
++{
++	dmr_start(true);
++	sim.repeater = true;
++	t3_stage_start();
++	CHECK(radio_t3v.lip_polls == 0);
++	unsigned sent = sim.air_count;
++	int keyed = hw.tx_calls;
++	uint8_t pdu[T3_CSBK_BYTES] = { [0] = 0x0C, [8] = 0x9C, [9] = 0x41 };
++	t3_crc_append(pdu, T3_CRC_MASK_USBD);
++	t3_data_rx(DMR_BURST_USBD, pdu, 1);
++	run(30);
++	CHECK(radio_t3v.lip_polls == 1 && radio_t3v.lip_poll_dst == 40001u);
++	CHECK(radio_t3v.lip_poll_slot == 1 && radio_t3v.lip_poll_delay == 3);
++	radio_sm_t3_brief(&sm);
++	CHECK(sm.view.t3.lip_poll_dst == 40001u && sm.view.t3.lip_poll_ms == radio_t3v.lip_poll_ms);
++	uint32_t heard = radio_t3v.lip_poll_ms;
++	pdu[9]++;	// another target, with a bad CRC
++	t3_data_rx(DMR_BURST_USBD, pdu, 1);
++	run(30);
++	CHECK(radio_t3v.lip_polls == 1 && radio_t3v.lip_poll_dst == 40001u && radio_t3v.lip_poll_ms == heard);
++	t3_crc_append(pdu, T3_CRC_MASK_USBD);
++	t3_data_rx(DMR_BURST_USBD, pdu, 1);
++	run(30);
++	CHECK(radio_t3v.lip_polls == 2 && radio_t3v.lip_poll_dst == 40002u && radio_t3v.lip_poll_ms > heard);
++	CHECK(sim.air_count == sent && hw.tx_calls == keyed && radio_t3v.state == T3_CAMPED);
++}
++
++
++#if CONFIG_DMR_USBD_RX
++static void test_dmr_lip_unmatched(void)
++{
++	setup_codeplug();
++	chans[4].rx_only = true;
++	start();
++	req(RREQ_ZONE_POS, 3);
++	run(50);
++	CHECK(sm.view.ch.rx_only && !sm.view.t3.on);
++	dmr_burst_t b = {
++		.kind = DMR_BURST_USBD, .sync = DMR_SYNC_MS, .cc = 2, .ts = 2, .in_step = true, .len = T3_CSBK_BYTES,
++		.payload = { 0x0B, 0x0F, 0xF6, 0x88, 0x5F, 0xFF, 0x46, 0x47, 0xC8, 0xA4 },
++	};
++	t3_crc_append(b.payload, T3_CRC_MASK_USBD);
++	sim_rx(&b);
++	run(10);
++	CHECK(position_usbd_history(0, NULL) == 0);
++	radio_settings_t settings = sm.set;
++	settings.tx_inhibit = true;
++	radio_sm_set_settings(&sm, &settings, now);
++	unsigned sent = sim.air_count;
++	int keyed = hw.tx_calls;
++	b.sync = DMR_SYNC_BS;
++	sim_rx(&b);
++	b.sync = DMR_SYNC_MS;
++	b.payload[11] ^= 1u;
++	sim_rx(&b);
++	run(10);
++	CHECK(position_usbd_history(0, NULL) == 0);
++	t3_crc_append(b.payload, T3_CRC_MASK_USBD);
++	sim_rx(&b);
++	run(10);
++	position_usbd_t report;
++	CHECK(position_usbd_history(0, &report) == 1 && report.unit == 0 && report.source_hash == 0xA4 &&
++	      report.lat == 337490022 && report.lon == -843880033);
++	sim_rx(&b);
++	run(10);
++	CHECK(position_usbd_history(0, NULL) == 1);
++	b.payload[6] ^= 2u;	// a different position with the same hash
++	t3_crc_append(b.payload, T3_CRC_MASK_USBD);
++	sim_rx(&b);
++	run(10);
++	CHECK(position_usbd_history(0, &report) == 2 && report.unit == 0 && report.source_hash == 0xA4 &&
++	      report.lat != 337490022);
++	CHECK(sim.air_count == sent && hw.tx_calls == keyed);
++}
++#endif
++
++
++#if CONFIG_DMR_USBD_RX
++static void sim_lip_poll(uint8_t options, uint32_t unit)
++{
++	uint8_t pdu[T3_CSBK_BYTES] = { [0] = options, [7] = (uint8_t)(unit >> 16),
++		[8] = (uint8_t)(unit >> 8), [9] = (uint8_t)unit };
++	t3_crc_append(pdu, T3_CRC_MASK_USBD);
++	t3_data_rx(DMR_BURST_USBD, pdu, 1);
++	run(10);
++}
++
++static void test_t3_lip_uplink(void)
++{
++	dmr_start(true);
++	sim.repeater = true;
++	t3_stage_with(T3_OPT_LISTEN_ONLY, NULL);
++	CHECK(sm.vfo_idx == 0);
++	sm.vfo_other.seeded = true;
++	sm.vfo_other.ch = (channel_t){ .rx_hz = T3_TX_HZ, .tx_hz = T3_RX_HZ, .mode = RADIO_MODE_DMR, .rx_only = true };
++	const channel_t saved_vfo = sm.vfo_other.ch;
++	const uint32_t unit = 40001;
++	sim_lip_poll(0, unit);
++	CHECK(hw.rx_hz == T3_RX_HZ && radio_t3v.lip_listens == 0);	// TX inhibit explicitly opts in
++	radio_settings_t settings = sm.set;
++	settings.tx_inhibit = true;
++	radio_sm_set_settings(&sm, &settings, now);
++	sim_lip_poll(2, unit);
++	CHECK(hw.rx_hz == T3_RX_HZ && radio_t3v.lip_listens == 0);	// protected payloads leave the radio on the TSCC
++	sim_lip_poll(0, unit);
++	CHECK(hw.rx_hz == T3_TX_HZ && radio_t3v.lip_rx_hz == T3_TX_HZ && sm.view.ch.rx_hz == T3_RX_HZ &&
++	      radio_t3v.lip_listens == 1);
++	unsigned tx = sim.air_count;
++	int keyed = hw.tx_calls;
++	dmr_burst_t reply = {
++		.kind = DMR_BURST_USBD, .sync = DMR_SYNC_MS, .cc = 2, .in_step = true, .len = T3_CSBK_BYTES,
++		.payload = { 0x0B, 0x0F, 0xF6, 0x88, 0x5F, 0xFF, 0x46, 0x47, 0xC8 },
++	};
++	reply.payload[9] = dmrShortLcHash(unit);
++	t3_crc_append(reply.payload, T3_CRC_MASK_USBD);
++	sim_rx(&reply);
++	run(45);
++	CHECK(position_usbd_history(0, NULL) == 0);	// too early
++	dmr_burst_t other = reply;
++	other.payload[9] ^= 1u;
++	t3_crc_append(other.payload, T3_CRC_MASK_USBD);
++	sim_rx(&other);
++	run(10);
++	CHECK(position_usbd_history(0, NULL) == 0);	// wrong unit hash
++	other = reply;
++	other.payload[11] ^= 1u;
++	sim_rx(&other);
++	run(10);
++	CHECK(position_usbd_history(0, NULL) == 0);	// wrong CRC
++	sim_rx(&reply);
++	run(10);
++	position_usbd_t report;
++	CHECK(position_usbd_history(0, &report) == 1 && report.unit == unit &&
++	      report.lat == 337490022 && report.lon == -843880033);
++	CHECK(hw.rx_hz == T3_RX_HZ && radio_t3v.lip_rx_hz == 0 && radio_t3v.lip_replies == 1);
++	CHECK(radio_t3v.state == T3_CAMPED && sm.vfo_idx == 0 && sm.vfo_other.ch.rx_hz == saved_vfo.rx_hz &&
++	      sm.vfo_other.ch.tx_hz == saved_vfo.tx_hz);
++	CHECK(sim.air_count == tx && hw.tx_calls == keyed);
++
++	sim_lip_poll(0x0C, unit);
++	run(170);
++	CHECK(hw.rx_hz == T3_RX_HZ && radio_t3v.lip_listens == 1);
++	run(10);
++	CHECK(hw.rx_hz == T3_TX_HZ && radio_t3v.lip_listens == 2);
++	run(50);
++	sim_rx(&reply);
++	run(10);
++	CHECK(hw.rx_hz == T3_RX_HZ && radio_t3v.lip_replies == 2);
++
++	sim_lip_poll(0x0C, unit);
++	run(300);
++	CHECK(hw.rx_hz == T3_RX_HZ && radio_t3v.lip_timeouts == 1 && radio_t3v.lip_listens == 3);
++	sim_lip_poll(0, unit);
++	CHECK(hw.rx_hz == T3_TX_HZ);
++	settings.tx_inhibit = false;
++	radio_sm_set_settings(&sm, &settings, now);
++	CHECK(hw.rx_hz == T3_RX_HZ);
++	CHECK(position_usbd_history(0, NULL) == 1 && sim.air_count == tx && hw.tx_calls == keyed);
++
++	settings.tx_inhibit = true;
++	radio_sm_set_settings(&sm, &settings, now);
++	sim_lip_poll(0x0C, unit);
++	run(50);
++	CHECK(hw.rx_hz == T3_RX_HZ);
++	t3_csbk_t grant = { .lb = true, .op = T3_OP_TV_GRANT };
++	grant.u.grant.lpcn = 1;
++	grant.u.grant.slot = 2;
++	grant.u.grant.dst = T3_TG;
++	grant.u.grant.src = unit;
++	t3_csbk_rx(&grant, 1);
++	run(160);
++	CHECK(radio_t3v.state == T3_FOLLOW && radio_t3v.followed == 1 && sm.view.ch.timeslot == 2 &&
++	      hw.rx_hz == T3_RX_HZ && radio_t3v.lip_listens == 4);
++	dmr_burst_t header = { .kind = DMR_BURST_VOICE_LC_HEADER, .sync = DMR_SYNC_BS, .cc = 2, .ts = 2,
++			       .crc_ok = true, .in_step = true, .len = DMR_LC_FULL_BYTES };
++	uint8_t lc[DMR_LC_BYTES];
++	mk_lc(lc, true, T3_TG, unit);
++	dmr_lc_encode_full(lc, DMR_RS_MASK_VOICE_HEADER, header.payload);
++	sim_rx(&header);
++	run(10);
++	CHECK(sm.view.state == RS_RX && sm.view.dmr.call.src == unit);
++	CHECK(sim.air_count == tx && hw.tx_calls == keyed);
++
++	for (uint32_t i = 1; i <= POSITION_USBD_HISTORY + 1u; i++) {
++		position_usbd_add(&(position_usbd_t){ .unit = unit + i, .lat = (int32_t)i });
++	}
++	CHECK(position_usbd_history(0, &report) == POSITION_USBD_HISTORY && report.unit == unit + POSITION_USBD_HISTORY + 1u);
++	position_usbd_add(&(position_usbd_t){ .unit = unit + 2, .lat = 99 });
++	CHECK(position_usbd_history(0, &report) == POSITION_USBD_HISTORY && report.unit == unit + 2 && report.lat == 99);
++	CHECK(position_usbd_history(POSITION_USBD_HISTORY - 1u, &report) == POSITION_USBD_HISTORY && report.unit == unit + 3);
++}
++#endif
++
++
++
++// WTDW Location capture: one switch makes a transmitting system listen only, refuses PTT, and hops to VFO B for the
++// reply to a clear poll without TX inhibit; off puts the system back as it was set up
++static void test_t3_loc_capture(void)
++{
++	dmr_start(true);
++	sim.repeater = true;
++	t3_stage_start();
++	sm.vfo_other.seeded = true;
++	sm.vfo_other.ch = (channel_t){ .rx_hz = T3_TX_HZ, .tx_hz = T3_RX_HZ, .mode = RADIO_MODE_DMR, .rx_only = true };
++	const uint32_t unit = 40001;
++	radio_settings_t settings = sm.set;
++	settings.tx_inhibit = false;
++	settings.loc_capture = true;
++	radio_sm_set_settings(&sm, &settings, now);
++	t3_site_run(600);
++	CHECK(radio_t3v.state == T3_CAMPED);
++	unsigned sent = sim.air_count;
++	int keyed = hw.tx_calls;
++	req(RREQ_PTT, 1);
++	run(50);
++	CHECK(hw.tx_calls == keyed && sm.view.tx_deny == TXDENY_INHIBIT);
++	req(RREQ_PTT, 0);
++	run(50);
++	sim_lip_poll(0, unit);
++	CHECK(hw.rx_hz == T3_TX_HZ && radio_t3v.lip_rx_hz == T3_TX_HZ);	// listening on the input
++	dmr_burst_t reply = {
++		.kind = DMR_BURST_USBD, .sync = DMR_SYNC_MS, .cc = 2, .in_step = true, .len = T3_CSBK_BYTES,
++		.payload = { 0x0B, 0x0F, 0xF6, 0x88, 0x5F, 0xFF, 0x46, 0x47, 0xC8 },
++	};
++	reply.payload[9] = dmrShortLcHash(unit);
++	t3_crc_append(reply.payload, T3_CRC_MASK_USBD);
++	run(45);
++	sim_rx(&reply);
++	run(10);
++	position_usbd_t report;
++	CHECK(position_usbd_history(0, &report) >= 1 && report.unit == unit && report.kind == POSITION_RX_USBD);
++	CHECK(hw.rx_hz == T3_RX_HZ && sim.air_count == sent && hw.tx_calls == keyed);
++	settings.loc_capture = false;
++	radio_sm_set_settings(&sm, &settings, now);
++	t3_site_run(600);
++	CHECK(radio_t3v.state == T3_CAMPED);
++	sim_lip_poll(0, unit);
++	CHECK(hw.rx_hz == T3_RX_HZ && radio_t3v.lip_rx_hz == 0);	// off: the radio stays on the control channel
++}
++
+ int main(int argc, char **argv)
+ {
+ #if CONFIG_CW
+@@ -14557,6 +14798,12 @@ int main(int argc, char **argv)
+ 	test_t3_stun_kept();
+ 	test_t3_kill_kept();
+ 	test_t3_poll();
++	test_t3_lip_poll();
++#if CONFIG_DMR_USBD_RX
++	test_dmr_lip_unmatched();
++	test_t3_lip_uplink();
++	test_t3_loc_capture();
++#endif
+ 	test_t3_ip_gateway();
+ 	test_t3_ip_advice();
+ 	test_t3_supl();
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index ff1dd66..00b1a54 100644
+index ff1dd66..c478859 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
-@@ -3178,12 +3178,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+@@ -70,6 +70,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <math.h>
+ #include "ui_sim.h"
+ #include <zlib.h>
+ // The board is changed at run time here (display, key map): this file defines it writable, the UI sees it const
+@@ -2871,6 +2872,39 @@ static const ui_gps_sat_t sim_sats[] = {
+ };
+ #define SIM_SATS	(sizeof(sim_sats) / sizeof(sim_sats[0]))
+ 
++#if CONFIG_DMR_USBD_RX
++// Tools > Locations: a few positions heard (token "locs"), ranges from a fixed point near Memphis
++static bool sim_locs;
++static const struct { uint32_t unit, dst; int32_t lat, lon; uint32_t age_ms; uint8_t hash, kind; bool group; } sim_loc[] = {
++	{ 3121407, 0, 351702000, -899987000, 8000, 0, POSITION_RX_USBD, false },
++	{ 3121212, 0, 350743000, -900490000, 21000, 0, POSITION_RX_USBD, false },
++	{ 3125678, 31201, 351495000, -900634000, 60000, 0, POSITION_RX_LRRP, true },
++	{ 0, 0, 352801000, -901612000, 180000, 0xA4, POSITION_RX_USBD, false },
++	{ 3121003, 31205, 351488000, -899150000, 360000, 0, POSITION_RX_LRRP, true },
++};
++
++uint8_t ui_svc_usbd_history(uint16_t i, position_usbd_t *out)
++{
++	uint8_t n = sim_locs ? (uint8_t)(sizeof sim_loc / sizeof sim_loc[0]) : 0;
++	if (out != NULL && i < n) {
++		*out = (position_usbd_t){ .unit = sim_loc[i].unit, .dst = sim_loc[i].dst, .lat = sim_loc[i].lat,
++			.lon = sim_loc[i].lon, .heard_ms = hal_millis() - sim_loc[i].age_ms, .source_hash = sim_loc[i].hash,
++			.kind = sim_loc[i].kind, .group = sim_loc[i].group };
++	}
++	return n;
++}
++
++bool ui_svc_loc_range(const position_usbd_t *p, uint32_t *m, uint16_t *deg)
++{
++	// A flat approximation is enough for the screens: 1e-7 degree of latitude is 0.0111 m
++	double dy = (p->lat - 351495000) * 0.0111, dx = (p->lon + 900490000) * 0.0111 * 0.818;
++	*m = (uint32_t)sqrt(dx * dx + dy * dy);
++	double a = atan2(dx, dy) * 180.0 / 3.14159265358979;
++	*deg = (uint16_t)(a < 0 ? a + 360.0 : a);
++	return true;
++}
++#endif
++
+ bool ui_svc_position(ui_position_t *out)
+ {
+ 	memset(out, 0, sizeof(*out));
+@@ -3045,6 +3079,10 @@ static void advance(uint32_t ms)
+ 
+ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ {
++#if CONFIG_DMR_USBD_RX
++	sim_locs = false;
++	sim_late[UI_SET_LOC_CAPTURE - UI_SET_RAM_COUNT] = 0;
++#endif
+ 	emergency_on = false;
+ 	sim_foreign = sim_held = false;
+ 	disp.width = g->w;
+@@ -3178,12 +3216,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
  	ui_svc_setting_set(UI_SET_HINTS, 1);
  	ui_svc_setting_set(UI_SET_LARGE_TEXT, 0);
  #if CONFIG_UI_KAWAII
@@ -1442,11 +3294,43 @@ index ff1dd66..00b1a54 100644
  	ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 0);
  	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
  	ui_svc_setting_set(UI_SET_TOT_S, 180);
+@@ -3930,6 +3970,12 @@ static bool run_token(char *t, char *err, size_t len)
+ 		serial++;
+ 		return true;
+ 	}
++#if CONFIG_DMR_USBD_RX
++	if (strcmp(t, "locs") == 0) {
++		sim_locs = true;
++		return true;
++	}
++#endif
+ 	if (strcmp(t, "t3cli") == 0) {		// the next call from the PSTN gateway gives this caller's number
+ 		snprintf(t3_cli_digits, sizeof t3_cli_digits, "%s", arg != NULL ? arg : "");
+ 		return true;
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..13eddbb 100644
+index 67d22f5..cbd14f6 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -151,7 +151,10 @@ static const flow_t flows[] = {
+@@ -32,10 +32,16 @@
+ #define ADV_BELOW_DIAG_N	0
+ #endif
+ 
++// Tools' last row before WTDW's Locations, which is appended after every other tool
++#if CONFIG_DMR_USBD_RX
++#define TOOLS_LAST "ok 6 up up"
++#else
++#define TOOLS_LAST "ok 6 up"
++#endif
+ #if CONFIG_RSSI_GRAPH
+-#define TOOLS_LAST_EXISTING "ok 6 up up"
++#define TOOLS_LAST_EXISTING TOOLS_LAST " up"
+ #else
+-#define TOOLS_LAST_EXISTING "ok 6 up"
++#define TOOLS_LAST_EXISTING TOOLS_LAST
+ #endif
+ 
+ static int fails, flows_run;
+@@ -151,7 +157,10 @@ static const flow_t flows[] = {
  	{ "P25 dual watch: A in P25", "dlmode:p25", "quick 7", "dual=1 sel=A shows=P25 hides=No_tone hides=12.5k", 2, false },
  #if CONFIG_P25_TRUNK
  	// A trunked channel: the talk line says what the follower does, never what PTT calls (it is receive only)
@@ -1458,7 +3342,51 @@ index 67d22f5..13eddbb 100644
  	  0, false },
  	{ "P25 trunked home: control channel", "dlmode:p25", "p25t:2", "screen=home shows=Control_channel hides=RX_only",
  	  0, false },
-@@ -1200,7 +1203,7 @@ static const flow_t flows[] = {
+@@ -273,11 +282,11 @@ static const flow_t flows[] = {
+ 	{ "Tools omits Hotspot, USB network and Single-freq repeater", "", "ok 6",
+ 	  "screen=tools hides=Hotspot hides=USB_network hides=Single-freq_repeater", 2, false },
+ #if CONFIG_RSSI_GRAPH
+-	{ "RSSI graph from Tools", "", "ok 6 up ok rssi:-113 expect:screen=rssi-graph expect:shows=-113 up ok rssi:-72",
+-	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6, false },
+-	{ "RSSI graph shows a gap for unavailable measurements", "ok 6 up ok rssi:-113", "rssi:0",
++	{ "RSSI graph from Tools", "", TOOLS_LAST " ok rssi:-113 expect:screen=rssi-graph expect:shows=-113 up ok rssi:-72",
++	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6 + CONFIG_DMR_USBD_RX, false },
++	{ "RSSI graph shows a gap for unavailable measurements", TOOLS_LAST " ok rssi:-113", "rssi:0",
+ 	  "screen=rssi-graph shows=--_dBm", 0, false },
+-	{ "RSSI graph exits with Back", "ok 6 up ok", "back", "screen=tools", 1, false },
++	{ "RSSI graph exits with Back", TOOLS_LAST " ok", "back", "screen=tools", 1, false },
+ #endif
+ 	{ "Tools shortcut 3 opens Roaming", "ok 6", "3", "screen=roaming", 1, false },
+ 	{ "Tools shortcut opens APRS", "ok 6", SIM_TOOLS_APRS, "screen=aprs", 1, false },
+@@ -336,7 +345,7 @@ static const flow_t flows[] = {
+ 	{ "DMR encrypted RX without a usable cipher warns", "cipher:ready", "rx:9991234,201,e", "nomarkbefore=Joe shows=Encrypted:", 0, false },
+ 	{ "DMR clear RX ignores the transmit key", "cipher:ready", "rx:9991234,201,g", "nomarkbefore=Joe hides=Encrypted:", 0, false },
+ #if CONFIG_TONE_SCAN
+-	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH, false },
++	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH + CONFIG_DMR_USBD_RX, false },
+ 	{ "11 tone search shows the detected DCS code", "down tone-search " TOOLS_LAST_EXISTING " ok", "down ok",
+ 	  "screen=tonescan shows=D023I", 2, false },
+ #endif
+@@ -1159,12 +1168,12 @@ static const flow_t flows[] = {
+ 	{ "S VFO DMR: Up past AES-128 reaches Enhanced", "vfokey quick 4 back", "quick 5 up up up up ok", "vfoaes=777", 7,
+ 	  false },
+ 	// Tools, Trunk table on an NXDN VFO: a voice channel number and its RX frequency, typed without the point
+-	{ "S NXDN trunk table: add a voice channel", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok",
+-	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19, false },
+-	{ "S NXDN trunk table: # deletes a row", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok ctx",
+-	  "screen=trunk-table hides=748 toast=Deleted", 20, false },
+-	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 9 ok 1 2 ok",
+-	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10, false },
++	{ "S NXDN trunk table: add a voice channel", "nxdn vfokey quick 4 4 4 back", TOOLS_LAST " ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok",
++	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19 + CONFIG_DMR_USBD_RX, false },
++	{ "S NXDN trunk table: # deletes a row", "nxdn vfokey quick 4 4 4 back", TOOLS_LAST " ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok ctx",
++	  "screen=trunk-table hides=748 toast=Deleted", 20 + CONFIG_DMR_USBD_RX, false },
++	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", TOOLS_LAST " ok ok 9 ok 1 2 ok",
++	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10 + CONFIG_DMR_USBD_RX, false },
+ 	{ "S NXDN trunk table: hidden off NXDN", "", "ok 6", "screen=tools hides=Trunk_table", 2, false },
+ 	{ "S VFO NXDN: digits type an AES ID", "nxdn vfokey quick 4 4 4 back", "quick 3 0 ok", "vfoaes=0", 4, false },
+ #if CONFIG_NXDN_SCRAMBLER
+@@ -1200,7 +1209,7 @@ static const flow_t flows[] = {
  	  "screen=zone focus=05_Metro_DMR toast=System_not_set_up", 3, false },
  	{ "T Home on a trunked channel: the system and Ready", "t3 dlpos:3", "", "screen=home shows=County shows=Ready hides=CC",
  	  0, false },
@@ -1467,7 +3395,17 @@ index 67d22f5..13eddbb 100644
  	{ "T Home on the fallback channel", "t3 dlpos:3 t3state:fallback", "", "screen=home shows=Fallback", 0, false },
  	{ "T back on the system", "t3 dlpos:3 t3state:fallback", "t3state:back", "screen=home toast=Back_on_County", 0, false },
  	{ "T Home on a channel without its system", "t3 dlpos:5", "", "screen=home shows=System_not_set_up", 0, false },
-@@ -2670,6 +2673,13 @@ static void home_name_layout_checks(void)
+@@ -1568,6 +1577,9 @@ static const flow_t flows_k[] = {
+ #endif
+ #if CONFIG_YSF
+ 	  " ok ok"	// DG-ID up and down, the last two values
++#endif
++#if CONFIG_DMR_USBD_RX
++	  " ok"		// Location capture
+ #endif
+ 	  , "ok", "set47=0", 1,
+ 	  false },
+@@ -2670,6 +2682,13 @@ static void home_name_layout_checks(void)
  	static const char frequency[] = "453.625";
  	char error[256], issues[1][160];
  	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
@@ -1481,7 +3419,7 @@ index 67d22f5..13eddbb 100644
  	int name = sim_text_height(channel), freq = sim_text_height(frequency);
  	if (name == 0 || freq <= name ||
  	    !sim_run("ok 7 2 down down down down down down down down down expect:shows=Large_channel_name ok long:back wait:2000",
-@@ -2702,7 +2712,7 @@ static void factory_menu_icon_checks(void)
+@@ -2702,7 +2721,7 @@ static void factory_menu_icon_checks(void)
      for (unsigned g = 0; g < 2; ++g) {
          char err[240] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
@@ -1490,7 +3428,7 @@ index 67d22f5..13eddbb 100644
              printf("FAIL menu icons setup [%s]: %s\n", sizes[g], err); fails++; continue;
          }
          for (unsigned focus = 0; focus < 7; ++focus) {
-@@ -2747,7 +2757,7 @@ static void factory_digital_checks(void)
+@@ -2747,7 +2766,7 @@ static void factory_digital_checks(void)
              char err[240] = "", cmd[120], issues[1][160];
              sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
              snprintf(cmd, sizeof cmd, "dlmode:%s battery:100", modes[m].mode);
@@ -1499,7 +3437,7 @@ index 67d22f5..13eddbb 100644
                  !sim_run(cmd, err, sizeof err)) { printf("FAIL Classic setup %s %s: %s\n", sizes[g], modes[m].mode, err); fails++; continue; }
              if (m == 0 && !sim_run("expect:shows=S0 expect:shows=CC expect:shows=TS", err, sizeof err)) { printf("FAIL Classic DMR persistent fields: %s\n", err); fails++; }
              if (m != 0) {
-@@ -2806,7 +2816,7 @@ static void factory_wiresx_checks(void)
+@@ -2806,7 +2825,7 @@ static void factory_wiresx_checks(void)
      for (unsigned i = 0; i < 2; ++i) {
          char err[256] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -1508,7 +3446,7 @@ index 67d22f5..13eddbb 100644
              printf("FAIL Classic WIRES-X setup %s: %s\n", sizes[i], err); fails++; continue;
          }
          const char *paths[] = {"quick 9 expect:screen=wiresx back back", "quick 9 expect:screen=wiresx ok expect:shows=Waiting_for_node back back", "quick 9 expect:screen=wiresx down ok 0 0 0 1 4 ok expect:shows=Waiting_for_node back back"};
-@@ -2828,7 +2838,7 @@ static void factory_dual_zone_checks(void)
+@@ -2828,7 +2847,7 @@ static void factory_dual_zone_checks(void)
      for (unsigned i = 0; i < 2; ++i) {
          char err[256] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -1517,7 +3455,7 @@ index 67d22f5..13eddbb 100644
              printf("FAIL Classic two zones [%s]: %s %s\n", sizes[i], err, err[0] ? "" : issues[0]); fails++;
          } else printf("# PASS Classic two zones, frequencies and idle meters [%s]\n", sizes[i]);
      }
-@@ -2841,7 +2851,7 @@ static void factory_classic_checks(void)
+@@ -2841,7 +2860,7 @@ static void factory_classic_checks(void)
      for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
          char err[240] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -1526,7 +3464,7 @@ index 67d22f5..13eddbb 100644
                       "expect:shows=Factory_Classic long:back wait:2000", err, sizeof err) ||
              ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_FACTORY ||
              !sim_run("reboot battery:100 expect:shows=100%", err, sizeof err) ||
-@@ -2934,7 +2944,7 @@ static void centered_home_checks(void)
+@@ -2934,7 +2953,7 @@ static void centered_home_checks(void)
  		char err[240] = "", issues[1][160];
  		sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
  		int old_height = ui_layout.strip_h;
@@ -1535,7 +3473,7 @@ index 67d22f5..13eddbb 100644
  			     "expect:shows=Centered_Home long:back wait:2000 expect:shows=Local_repeaters "
  			     "expect:centered=COUNTY_DMR expect:centered=TG_3100_USA", err, sizeof err) ||
  		    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_CENTERED || ui_layout.strip_h <= old_height ||
-@@ -3160,8 +3170,22 @@ int main(int argc, char **argv)
+@@ -3160,8 +3179,22 @@ int main(int argc, char **argv)
  #endif
  	{
  		char err[256];
@@ -1559,3 +3497,23 @@ index 67d22f5..13eddbb 100644
  			printf("FAIL kawaii startup preserves owner text and replaces branding: %s\n", err);
  			fails++;
  		}
+@@ -3217,6 +3250,19 @@ int main(int argc, char **argv)
+ 	about_checks();
+ 	compact_dmr_recent_checks();
+ 	call_screen_checks();
++#if CONFIG_DMR_USBD_RX
++	{
++		// WTDW Tools > Locations: the capture switch, the list, one entry, and the LOC tag while capture is on
++		char loc_error[256];
++		sim_reset(sim_geom_find("240x320"), SIM_MAP_K);
++		if (!sim_run("locs ok 6 up ok expect:screen=locations expect:shows=Location_capture expect:shows=3121407 "
++			     "ok expect:shows=On down ok expect:screen=location expect:shows=USBD_(LIP) back back back back "
++			     "expect:screen=home expect:shows=LOC", loc_error, sizeof loc_error)) {
++			printf("FAIL Locations: %s\n", loc_error);
++			fails++;
++		}
++	}
++#endif
+ 	heard_checks();
+ 	station_checks();
+ 	vfo_split_dmr_checks();
