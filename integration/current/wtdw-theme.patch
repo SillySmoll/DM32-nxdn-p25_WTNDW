@@ -1,3 +1,25 @@
+diff --git a/boards/dm32/freertos_board.h b/boards/dm32/freertos_board.h
+index 1805681..fbf7db5 100644
+--- a/boards/dm32/freertos_board.h
++++ b/boards/dm32/freertos_board.h
+@@ -20,13 +20,14 @@
+ // With a reduced protocol set, LTO can deepen the modem task's YSF callback chain.
+ // Reserve these extra words in the heap as well so other tasks keep their headroom.
+ #define DMR_TASK_STACK          576
+-#define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 1280 + (DMR_TASK_STACK - 512) * 4)
++#define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 1280 + 64 + (DMR_TASK_STACK - 512) * 4)
+ #else
+-#define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 1280)
++#define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 1280 + 64)
+ #endif
+ #define START_TASK_STACK	704
+ #define RADIO_TASK_STACK	832
+-#define UI_TASK_STACK_WORDS	688
++// WTDW: 16 more words for Home's talkgroup names (and the 64 bytes for them in the heap above)
++#define UI_TASK_STACK_WORDS	704
+ #endif
+ 
+ #endif
 diff --git a/config/features.mk b/config/features.mk
 index 1114f63..a1ee10b 100644
 --- a/config/features.mk
@@ -489,7 +511,7 @@ index 7a42116..038c894 100644
  	uint8_t battery;	// radio_batt_t
  	uint8_t battery_pct;	// board.power->battery_pct(), 0 if unknown
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index e174d33..36d250e 100644
+index e174d33..095f780 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
 @@ -109,6 +109,26 @@ static void cw_cancel(radio_sm_t *sm);
@@ -588,7 +610,7 @@ index e174d33..36d250e 100644
  #if CONFIG_DMR_IP_GATEWAY
  	env.packet = hostlink_net_air_packet;
  	hostlink_net_air_start();
-@@ -3863,6 +3915,128 @@ static void t3_retune(radio_sm_t *sm, const t3_chan_t *c, uint8_t slot, uint32_t
+@@ -3863,6 +3915,140 @@ static void t3_retune(radio_sm_t *sm, const t3_chan_t *c, uint8_t slot, uint32_t
  	}
  }
  
@@ -640,6 +662,18 @@ index e174d33..36d250e 100644
 +		sm->t3_slc_n = dmr_call_short_lc(NULL, NULL);
 +		memset(sm->t3_at, 0, sizeof(sm->t3_at));
 +	}
++}
++
++// Drop a listen without retuning: for callers that tune next themselves (leaving or restarting a system), which
++// keeps the DMR reconfiguration off their stack
++static void t3_lip_cancel(radio_sm_t *sm)
++{
++	if (sm->t3_lip_hz != 0) {
++		sm->t3_ticks = dmr_call_ticks(NULL);
++		sm->t3_slc_n = dmr_call_short_lc(NULL, NULL);
++		memset(sm->t3_at, 0, sizeof(sm->t3_at));
++	}
++	sm->t3_lip_dst = sm->t3_lip_hz = radio_t3v.lip_rx_hz = 0;
 +}
 +
 +static bool t3_lip_expired(const radio_sm_t *sm, uint32_t now_ms)
@@ -717,7 +751,7 @@ index e174d33..36d250e 100644
  // Where the engine says. A burst list still with the stack (an answer before leaving a payload channel, 6.6.2.3.2.7)
  // goes out first: a new slot or channel would drop it before its slot came
  static void t3_tune(radio_sm_t *sm, const t3_act_t *a, uint32_t now_ms)
-@@ -3925,8 +4099,20 @@ static bool t3_tap(const dmr_burst_t *b, uint32_t now_ms, void *ctx)
+@@ -3925,8 +4111,20 @@ static bool t3_tap(const dmr_burst_t *b, uint32_t now_ms, void *ctx)
  {
  	radio_sm_t *sm = ctx;
  	if (!sm->t3_on) {
@@ -738,7 +772,7 @@ index e174d33..36d250e 100644
  	uint8_t slot = (b->ts == 1 || b->ts == 2) ? (uint8_t)b->ts : 0;
  	// TV_Inactive measures signal quality (6.6.2.3.2.9 a): every burst with a sync counts, a hang's idles included
  	if (slot != 0) {
-@@ -3947,6 +4133,23 @@ static bool t3_tap(const dmr_burst_t *b, uint32_t now_ms, void *ctx)
+@@ -3947,6 +4145,23 @@ static bool t3_tap(const dmr_burst_t *b, uint32_t now_ms, void *ctx)
  			}
  		}
  	}
@@ -762,17 +796,17 @@ index e174d33..36d250e 100644
  	if (b->kind != DMR_BURST_CSBK && b->kind != DMR_BURST_MBC_HEADER && b->kind != DMR_BURST_MBC_CONT &&
  	    b->kind != DMR_BURST_DATA_HEADER && b->kind != DMR_BURST_RATE_12_DATA) {
  		return false;
-@@ -4324,6 +4527,9 @@ static void t3_monitor(radio_sm_t *sm)
+@@ -4324,6 +4539,9 @@ static void t3_monitor(radio_sm_t *sm)
  // Start the engine on t3s
  static void t3_begin(radio_sm_t *sm, uint32_t now_ms)
  {
 +#if CONFIG_DMR_USBD_RX
-+	t3_lip_restore(sm);
++	t3_lip_cancel(sm);	// t3_begin tunes the control channel next
 +#endif
  	if (sm->t3_on) {
  		t3_ms_stop(&t3m);
  		sm->t3_on = false;
-@@ -4410,6 +4616,8 @@ void radio_sm_t3_brief(radio_sm_t *sm)
+@@ -4410,6 +4628,8 @@ void radio_sm_t3_brief(radio_sm_t *sm)
  	b->state = x->state;
  	b->reg = x->reg;
  	b->polls = x->polls;
@@ -781,17 +815,17 @@ index e174d33..36d250e 100644
  	b->poll_fails = x->poll_fails;
  }
  
-@@ -4429,6 +4637,9 @@ static void t3_leave(radio_sm_t *sm)
+@@ -4429,6 +4649,9 @@ static void t3_leave(radio_sm_t *sm)
  	if (!sm->t3_on) {
  		return;
  	}
 +#if CONFIG_DMR_USBD_RX
-+	t3_lip_restore(sm);
++	t3_lip_cancel(sm);	// whoever leaves tunes next
 +#endif
  	t3_rx_sleep(sm, false, sm->t3_now);
  	t3_ms_stop(&t3m);
  	sm->t3_on = false;
-@@ -4444,7 +4655,7 @@ static void t3_leave(radio_sm_t *sm)
+@@ -4444,7 +4667,7 @@ static void t3_leave(radio_sm_t *sm)
  		sm->t3_polling = false;
  		radio_t3v.poll_fails++;		// left before the answer
  	}
@@ -800,7 +834,7 @@ index e174d33..36d250e 100644
  	t3_publish(sm);
  }
  
-@@ -4475,7 +4686,8 @@ static bool t3_channel(radio_sm_t *sm, uint16_t number, const channel_t *ch)
+@@ -4475,7 +4698,8 @@ static bool t3_channel(radio_sm_t *sm, uint16_t number, const channel_t *ch)
  	radio_t3v.unavail = false;
  	sm->t3_tagged = true;
  	sm->t3_recheck = ch->accept_bad_crc;
@@ -810,7 +844,7 @@ index e174d33..36d250e 100644
  		// Another channel of the system running: the same TSCC, the new channel's talkgroups
  		uint8_t ntg = t3s.cfg.ntg;
  		t3_tg_t tg[T3_TG_MAX];
-@@ -4496,14 +4708,17 @@ static bool t3_channel(radio_sm_t *sm, uint16_t number, const channel_t *ch)
+@@ -4496,14 +4720,17 @@ static bool t3_channel(radio_sm_t *sm, uint16_t number, const channel_t *ch)
  		sm->t3_fb_number = 0;
  		return false;
  	}
@@ -831,7 +865,7 @@ index e174d33..36d250e 100644
  		// A receive-only channel never transmits (channel-modes.md 2.1): no registration from it either
  		t3s.cfg.opts |= T3_OPT_LISTEN_ONLY;
  	}
-@@ -4739,6 +4954,18 @@ static void t3_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -4739,6 +4966,18 @@ static void t3_tick(radio_sm_t *sm, uint32_t now_ms)
  	if (!sm->t3_on) {
  		return;
  	}
@@ -850,7 +884,7 @@ index e174d33..36d250e 100644
  	t3_monitor(sm);
  	uint32_t tc = dmr_call_ticks(NULL);
  	uint32_t n = tc - sm->t3_ticks;
-@@ -4858,6 +5085,9 @@ static void t3_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -4858,6 +5097,9 @@ static void t3_tick(radio_sm_t *sm, uint32_t now_ms)
  	t3_sd_inbox(sm);
  	t3_poll_tick(sm);
  	t3_publish(sm);
@@ -860,7 +894,7 @@ index e174d33..36d250e 100644
  }
  #endif
  
-@@ -6586,7 +6816,7 @@ static bool aprs_can_start(const radio_sm_t *sm)
+@@ -6586,7 +6828,7 @@ static bool aprs_can_start(const radio_sm_t *sm)
  #endif
  	if (sm->aprs_phase != APRS_RF_OFF || sm->ptt || sm->hotspot || sm->view.vfo_am ||
  	    (sm->view.state != RS_IDLE && !(sm->view.state == RS_RX && bcast_listening(sm))) ||
@@ -869,7 +903,7 @@ index e174d33..36d250e 100644
  	    board.afsk->tx_start == NULL) {
  		return false;
  	}
-@@ -7907,7 +8137,7 @@ static void p25t_burst(radio_sm_t *sm, const trunk_ops_t *tk, uint32_t hz)
+@@ -7907,7 +8149,7 @@ static void p25t_burst(radio_sm_t *sm, const trunk_ops_t *tk, uint32_t hz)
  	static const subtone_t none = { TONE_NONE, 0 };
  	const radio_air_ops_t *o = air_ops(sm);
  
@@ -878,7 +912,7 @@ index e174d33..36d250e 100644
  	    sm->view.ch.rx_only) {
  		tk->burst_drop();
  		return;
-@@ -8232,7 +8462,7 @@ static void ptt_down(radio_sm_t *sm, uint32_t now_ms)
+@@ -8232,7 +8474,7 @@ static void ptt_down(radio_sm_t *sm, uint32_t now_ms)
  
  	uint8_t reason = tx_check(sm);
  	if (reason != TXDENY_NONE) {
@@ -887,7 +921,7 @@ index e174d33..36d250e 100644
  			tx_limit_refused(radio_tx_frequency(&sm->view));	// counted here: tx_check is also a plain test elsewhere
  		}
  		sm->deny_rx = reason == TXDENY_BUSY && was_rx && sm->view.ch.mode == RADIO_MODE_FM;
-@@ -9278,6 +9508,7 @@ static void settings_to_radio(const settings_t *st, radio_settings_t *s)
+@@ -9278,6 +9520,7 @@ static void settings_to_radio(const settings_t *st, radio_settings_t *s)
  	s->fm_mdc_when = st->rs_fm_mdc_when <= (CODEPLUG_ANI_PRE | CODEPLUG_ANI_POST) ? st->rs_fm_mdc_when : 0;
  	s->dmr_roger = (st->rs_flags & SETTINGS_RS_DMR_ROGER) != 0;
  	s->tx_inhibit = (st->rs_flags & SETTINGS_RS_TX_INHIBIT) != 0;
@@ -895,7 +929,7 @@ index e174d33..36d250e 100644
  	s->scan_priority = (st->rs_flags & SETTINGS_RS_SCAN_PRIORITY) != 0;
  	s->scan_beep = (st->rs_flags & SETTINGS_RS_SCAN_BEEP) != 0;
  	s->key_beep = (st->rs_flags & SETTINGS_RS_KEY_BEEP) != 0;
-@@ -9314,6 +9545,8 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+@@ -9314,6 +9557,8 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
  				 (s->scan_beep ? SETTINGS_RS_SCAN_BEEP : 0) | (s->key_beep ? SETTINGS_RS_KEY_BEEP : 0) |
  				 (s->talk_permit ? 0 : SETTINGS_RS_NO_TALK_PERMIT) | SETTINGS_RS_SCAN_DWELL_SET |
  				 (s->dmr_roger ? SETTINGS_RS_DMR_ROGER : 0));
@@ -904,7 +938,7 @@ index e174d33..36d250e 100644
  	st->rs_scan_resume = s->scan_resume;
  	st->rs_scan_hold_s = s->scan_hold_s;
  	st->rs_scan_delay_ms = s->scan_delay_ms;
-@@ -9358,6 +9591,13 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
+@@ -9358,6 +9603,13 @@ static void radio_to_settings(const radio_settings_t *s, uint32_t now_ms)
  
  static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now_ms)
  {
@@ -918,7 +952,7 @@ index e174d33..36d250e 100644
  #if CONFIG_DMR
  	bool reply_changed = s->reply_s != sm->set.reply_s || s->sfr_rx != sm->set.sfr_rx ||
  		s->talk_permit != sm->set.talk_permit;	// the permit hold (permit_before_key)
-@@ -9383,6 +9623,21 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
+@@ -9383,6 +9635,21 @@ static void use_settings(radio_sm_t *sm, const radio_settings_t *s, uint32_t now
  	roam_set_cfg(&sm->roam, &rc);
  #endif
  	activity(sm, now_ms);
@@ -940,7 +974,7 @@ index e174d33..36d250e 100644
  #if CONFIG_DMR
  	if (reply_changed && sm->dmr_running) {
  		dmr_configure(sm);	// the reply window, an SFR user's copies, the talk permit
-@@ -9592,6 +9847,7 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
+@@ -9592,6 +9859,7 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
  	sm->base_squelch = RADIO_SQUELCH_DEFAULT;
  	sm->view.squelch = RADIO_SQUELCH_DEFAULT;
  	settings_to_radio(&st, &sm->set);	// as saved (docs/spec/settings-store.md 3)
@@ -948,7 +982,7 @@ index e174d33..36d250e 100644
  #if CONFIG_DMR
  	sm->dmr_killed = (st.t3_kill & SETTINGS_T3_KILLED) != 0;	// a kill holds in a build without trunking too
  	sm->view.dmr.killed = sm->dmr_killed;
-@@ -9644,6 +9900,9 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
+@@ -9644,6 +9912,9 @@ void radio_sm_init(radio_sm_t *sm, uint32_t now_ms)
  	sm->view.dmr.codec = sm->codec;
  	sm->hs_power = default_power();
  	dmr_call_init(board.dmr);	// board.dmr NULL: DMR channels receive nothing and refuse PTT
@@ -958,7 +992,7 @@ index e174d33..36d250e 100644
  	ambeVoiceInit(pcm_audio(), board.vocoder);
  #if CONFIG_DMR_REPLAY
  	ambeVoiceReplayInit(board.dmr_replay);
-@@ -10158,7 +10417,7 @@ static bool monitor_restore(void *ctx)
+@@ -10158,7 +10429,7 @@ static bool monitor_restore(void *ctx)
  {
  	radio_sm_t *sm = ctx;
  #if CONFIG_DMR
@@ -967,7 +1001,7 @@ index e174d33..36d250e 100644
  #if CONFIG_DMR_TRUNK
  	auto_t3_stop(sm);
  #endif
-@@ -10367,7 +10626,7 @@ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_prob
+@@ -10367,7 +10638,7 @@ static bool monitor_tune_profile(radio_sm_t *sm, uint32_t hz, const monitor_prob
  	sm->hear_all_latch = profile && profile->channel_mode != RADIO_MODE_FM;
  	bool dmr = profile && profile->mode == MC_DMR;
  	sm->view.monitor_scan.dmr_control = MONITOR_DMR_NO_CONTROL;
@@ -976,7 +1010,7 @@ index e174d33..36d250e 100644
  	if (dmr) {
  		uint32_t slc, bad;
  		sm->monitor_slc_count = dmr_call_short_lc(&slc, &bad);
-@@ -11175,7 +11434,7 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11175,7 +11446,7 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
  		uint32_t elapsed = now_ms - sm->cw_rf_start_ms;
  		// A separate hard cap applies even when the ordinary channel TOT is disabled.
  		if (sm->view.state != RS_TX || sm->standby || sm->hotspot || sm->power_off_req ||
