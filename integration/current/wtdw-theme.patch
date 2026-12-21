@@ -52,8 +52,380 @@ index 1114f63..aeb81f6 100644
  
  FEATURE_DEFS := $(foreach f,$(FEATURES) DMR_DATA_CORE POSITION AIR IMBE MBE,-DCONFIG_$(f)=$(if $(call feature_on,$(f)),1,0))
  
+diff --git a/core/codeplug/trunk_add.c b/core/codeplug/trunk_add.c
+new file mode 100644
+index 0000000..39f3478
+--- /dev/null
++++ b/core/codeplug/trunk_add.c
+@@ -0,0 +1,306 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Trunked systems written on the radio (trunk_add.h): the records of docs/spec/channel-modes.md 7 with the Tier III and
++// P25 blocks of dmr-trunking-codeplug.md 1-2 and p25-codeplug.md 3, and a channel tagged with the system
++#include <string.h>
++#include "config.h"
++#if CONFIG_TRUNK_ADD
++#include "codeplug/trunk_add.h"
++#include "codeplug/codeplug_kv.h"
++#include "codeplug/codeplug_tag.h"
++#include "codeplug/codeplug_records.h"
++#include "radio/radio.h"
++
++#define TSYS_T3_BLOCK	23u	// the Tier III block up to its site count (dmr-trunking-codeplug.md 1): any site
++#define TSYS_P25_BLOCK	10u	// P25_CP_TSYS_LEN (p25-codeplug.md 3)
++#define TSYS_CHAN_BODY	11u	// a control channel's body: LCN / channel (2), RX Hz (4), TX Hz (4), Tier III CC (1)
++// Tier III options (t3_ms.h): follow all-calls, emergencies on any group, every group, private calls; take the first
++// system heard as ours (the user types no model or NET)
++#define TSYS_T3_OPTS	(0x0002u | 0x0004u | 0x0008u | 0x0010u | 0x0020u)
++#define TSYS_P25_NAC_SET 0x8000u	// P25_CP_NAC_SET
++
++static trunk_sys_t tsys_job;
++static uint8_t tsys_kv[CODEPLUG_SYS_HDR + 64u];
++
++static void tsys_wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
++static void tsys_wr32(uint8_t *p, uint32_t v) { tsys_wr16(p, (uint16_t)v); tsys_wr16(p + 2, (uint16_t)(v >> 16)); }
++static uint32_t tsys_rd32(const uint8_t *p)
++{
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++// The lowest record of family base below limit that isn't stored, -1 when all are
++static int tsys_free(uint16_t base, int limit)
++{
++	uint8_t used[32];
++	codeplug_kv_cursor_t c;
++	uint16_t key;
++
++	memset(used, 0, sizeof used);
++	codeplug_kv_begin(&c, base, (uint16_t)(base + 0xFFu));
++	while (codeplug_kv_next(&c, &key, NULL, 0) >= 0)
++		used[(key - base) >> 3] |= (uint8_t)(1u << ((key - base) & 7u));
++	for (int n = 0; n < limit; n++) {
++		if (!(used[n >> 3] & (1u << (n & 7))))
++			return n;
++	}
++	return -1;
++}
++
++// The key of system n's first control channel entry, 0 when it has none
++static uint16_t tsys_ctl_key(uint8_t n)
++{
++	codeplug_kv_cursor_t c;
++	uint16_t key;
++	uint8_t e[CODEPLUG_SYS_ENTRY_HDR];
++	int len;
++
++	codeplug_kv_begin(&c, CODEPLUG_KEY_SYS_CHAN, CODEPLUG_KEY_SYS_CHAN + 0xFFu);
++	while ((len = codeplug_kv_next(&c, &key, e, sizeof e)) >= 0) {
++		if (len >= (int)CODEPLUG_SYS_ENTRY_HDR && e[0] == n && e[1] == CODEPLUG_ENTRY_CHANNEL &&
++		    (e[3] & CODEPLUG_ENTRY_CONTROL))
++			return key;
++	}
++	return 0;
++}
++
++// The control channel entry of tsys_job into tsys_kv: its length
++static uint16_t tsys_ctl_entry(uint8_t n)
++{
++	uint8_t *b = &tsys_kv[CODEPLUG_SYS_ENTRY_HDR];
++	bool t3 = tsys_job.type == TRUNK_SYS_T3;
++
++	memset(tsys_kv, 0, CODEPLUG_SYS_ENTRY_HDR + TSYS_CHAN_BODY);
++	tsys_kv[0] = n;
++	tsys_kv[1] = CODEPLUG_ENTRY_CHANNEL;
++	tsys_kv[2] = t3 ? CODEPLUG_GROUP_NONE : 0u;	// Tier III: the whole system's; P25: site group 0
++	tsys_kv[3] = CODEPLUG_ENTRY_CONTROL;
++	// LCN / channel 0: by frequency only. Listen only, so TX = RX (never keyed)
++	tsys_wr32(&b[2], tsys_job.ctl_hz);
++	tsys_wr32(&b[6], tsys_job.ctl_hz);
++	if (t3) {
++		b[10] = 0xFFu;	// the system's color code
++		return (uint16_t)(CODEPLUG_SYS_ENTRY_HDR + TSYS_CHAN_BODY);
++	}
++	return (uint16_t)(CODEPLUG_SYS_ENTRY_HDR + 10u);
++}
++
++// The type's block fields the user sets (CC; NAC), in a block of tsys_kv already laid out
++static void tsys_block_fields(void)
++{
++	uint8_t *b = &tsys_kv[CODEPLUG_SYS_HDR];
++	if (tsys_job.type == TRUNK_SYS_T3)
++		b[4] = tsys_job.cc & 0x0Fu;
++	else
++		tsys_wr16(&b[5], tsys_job.nac == TRUNK_SYS_NAC_ANY ? 0u :
++			(uint16_t)(TSYS_P25_NAC_SET | (tsys_job.nac & 0x0FFFu)));
++}
++
++static void tsys_name(void)
++{
++	memset(&tsys_kv[12], 0, CODEPLUG_NAME_LEN);
++	strncpy((char *)&tsys_kv[12], tsys_job.name, CODEPLUG_NAME_LEN);
++}
++
++static trunk_add_result_t tsys_add(uint16_t zone, uint16_t pos, uint16_t *number_out, zone_edit_result_t *zr)
++{
++	bool t3 = tsys_job.type == TRUNK_SYS_T3;
++	int n = tsys_free(CODEPLUG_KEY_SYSTEM, (int)CODEPLUG_SYSTEMS_RUN);	// a number past them would never run
++	int at = tsys_free(CODEPLUG_KEY_SYS_CHAN, 0xFF);
++	uint16_t number = codeplug_free_channel();
++
++	if (n < 0)
++		return TRUNK_ADD_SYSTEMS_FULL;
++	if (at < 0 || number == 0)
++		return TRUNK_ADD_NO_ROOM;
++	// The record: listen only (flags 0), own ID 0 (the radio's), no fallback, then the type's block with its
++	// identity "any" so the first system heard on the control channel is taken
++	uint16_t blen = t3 ? TSYS_T3_BLOCK : TSYS_P25_BLOCK;
++	memset(tsys_kv, 0, CODEPLUG_SYS_HDR + blen);
++	tsys_kv[0] = tsys_job.type;
++	tsys_kv[3] = t3 ? 4u : 5u;		// the identity's length
++	tsys_name();
++	uint8_t *b = &tsys_kv[CODEPLUG_SYS_HDR];
++	if (t3) {
++		b[3] = 1u;			// category A
++		tsys_wr16(&b[5], TSYS_T3_OPTS);	// plan flags 0: learn the channels from the control channel
++	} else {
++		b[0] = b[1] = b[2] = 0xFFu;	// WACN any
++		tsys_wr16(&b[3], 0xFFFFu);	// system ID any
++		b[7] = 0x01u;			// options: follow every group
++	}
++	tsys_block_fields();
++	uint16_t skey = (uint16_t)(CODEPLUG_KEY_SYSTEM + n), ekey = (uint16_t)(CODEPLUG_KEY_SYS_CHAN + at);
++	if (!codeplug_kv_set(skey, tsys_kv, (uint16_t)(CODEPLUG_SYS_HDR + blen)))
++		return TRUNK_ADD_FLASH;
++	uint16_t elen = tsys_ctl_entry((uint8_t)n);
++	if (!codeplug_kv_set(ekey, tsys_kv, elen)) {
++		codeplug_kv_remove(skey);
++		return TRUNK_ADD_FLASH;
++	}
++	// The channel: its record the safe stand-in (DMR, receive only, on the control channel), then its tag
++	channel_t ch;
++	memset(&ch, 0, sizeof ch);
++	strncpy(ch.name, tsys_job.name, CODEPLUG_NAME_LEN);
++	ch.rx_hz = ch.tx_hz = tsys_job.ctl_hz;
++	ch.mode = RADIO_MODE_DMR;
++	ch.bw = RADIO_BW_12K5;
++	ch.power = CODEPLUG_POWER_DEFAULT;
++	ch.squelch = CODEPLUG_SQUELCH_DEFAULT;
++	ch.rx_only = true;
++	ch.color_code = t3 ? (uint8_t)(tsys_job.cc & 0x0Fu) : 1u;
++	ch.timeslot = 1;
++	zone_edit_result_t r = zone_edit_add_new(zone, pos, number, &ch);
++	if (zr != NULL)
++		*zr = r;
++	codeplug_tag_t tag;
++	memset(&tag, 0, sizeof tag);
++	tag.kind = t3 ? CODEPLUG_KIND_DMR_TRUNK : CODEPLUG_KIND_P25_TRUNK;
++	tag.system = (uint8_t)n;
++	tag.flags = 0;				// receive only
++	uint8_t params[3] = { 0x01u, 0u, 0u };	// P25: follow every group (P25_TCH_FOLLOW_ALL)
++	if (r != ZONE_EDIT_OK || !codeplug_tag_write(number, ch.name, &tag, params, t3 ? 0u : (uint16_t)sizeof params)) {
++		if (r == ZONE_EDIT_OK)
++			codeplug_delete_channel(number);
++		codeplug_kv_remove(ekey);
++		codeplug_kv_remove(skey);
++		return r != ZONE_EDIT_OK ? TRUNK_ADD_ZONE : TRUNK_ADD_FLASH;
++	}
++	if (number_out != NULL)
++		*number_out = number;
++	return TRUNK_ADD_OK;
++}
++
++static trunk_add_result_t tsys_change(void)
++{
++	uint8_t n = tsys_job.n;
++	uint16_t skey = (uint16_t)(CODEPLUG_KEY_SYSTEM + n);
++	int len = codeplug_kv_get(skey, tsys_kv, sizeof tsys_kv);
++	uint16_t need = tsys_job.type == TRUNK_SYS_T3 ? TSYS_T3_BLOCK : 7u;
++	if (len < (int)(CODEPLUG_SYS_HDR + need) || len > (int)sizeof tsys_kv || tsys_kv[0] != tsys_job.type) {
++		return TRUNK_ADD_GONE;
++	}
++	tsys_name();
++	tsys_block_fields();
++	bool ok = codeplug_kv_set(skey, tsys_kv, (uint16_t)len);
++	if (ok && tsys_job.ctl_hz != 0) {
++		uint16_t ekey = tsys_ctl_key(n);
++		int elen = ekey != 0 ? codeplug_kv_get(ekey, tsys_kv, sizeof tsys_kv) : -1;
++		if (elen >= (int)(CODEPLUG_SYS_ENTRY_HDR + 10u) && elen <= (int)sizeof tsys_kv) {
++			tsys_wr32(&tsys_kv[CODEPLUG_SYS_ENTRY_HDR + 2u], tsys_job.ctl_hz);
++			if (tsys_job.type == TRUNK_SYS_T3 || tsys_rd32(&tsys_kv[CODEPLUG_SYS_ENTRY_HDR + 6u]) == 0)
++				tsys_wr32(&tsys_kv[CODEPLUG_SYS_ENTRY_HDR + 6u], tsys_job.ctl_hz);
++			ok = codeplug_kv_set(ekey, tsys_kv, (uint16_t)elen);
++		} else {
++			int at = tsys_free(CODEPLUG_KEY_SYS_CHAN, 0xFF);
++			ok = at >= 0 && codeplug_kv_set((uint16_t)(CODEPLUG_KEY_SYS_CHAN + at), tsys_kv, tsys_ctl_entry(n));
++		}
++	}
++	return ok ? TRUNK_ADD_OK : TRUNK_ADD_FLASH;
++}
++
++trunk_add_result_t trunk_sys_delete(uint8_t n)
++{
++	if (n >= CODEPLUG_SYSTEMS_RUN)
++		return TRUNK_ADD_BAD;
++	codeplug_kv_cursor_t c;
++	uint16_t key;
++	int len;
++	bool ok = true;
++
++	// Its entries, one at a time: a walk ends when the area changes under it
++	for (bool again = true; again && ok;) {
++		again = false;
++		codeplug_kv_begin(&c, CODEPLUG_KEY_SYS_CHAN, CODEPLUG_KEY_SYS_CHAN + 0xFFu);
++		while ((len = codeplug_kv_next(&c, &key, tsys_kv, CODEPLUG_SYS_ENTRY_HDR)) >= 0) {
++			if (len >= 1 && tsys_kv[0] == n) {
++				ok = codeplug_kv_remove(key);
++				again = true;
++				break;
++			}
++		}
++	}
++	// Channels on it: no system, so a system added later with this number doesn't take them
++	for (bool again = true; again && ok;) {
++		again = false;
++		codeplug_kv_begin(&c, CODEPLUG_KEY_CH_TAG, CODEPLUG_KEY_CH_TAG + 0x3FFu);
++		while ((len = codeplug_kv_next(&c, &key, tsys_kv, sizeof tsys_kv)) >= 0) {
++			if (len >= (int)CODEPLUG_TAG_HDR && len <= (int)sizeof tsys_kv && tsys_kv[1] == n) {
++				tsys_kv[1] = CODEPLUG_SYSTEM_NONE;
++				tsys_kv[4] &= (uint8_t)~CODEPLUG_TAG_TX;
++				ok = codeplug_kv_set(key, tsys_kv, (uint16_t)len);
++				again = true;
++				break;
++			}
++		}
++	}
++	codeplug_kv_remove((uint16_t)(CODEPLUG_KEY_SYS_KEY + n));
++	if (!ok || !codeplug_kv_remove((uint16_t)(CODEPLUG_KEY_SYSTEM + n)))
++		return TRUNK_ADD_FLASH;
++	return TRUNK_ADD_OK;
++}
++
++
++bool trunk_sys_valid(const trunk_sys_t *s)
++{
++	if (s->type != TRUNK_SYS_T3 && s->type != TRUNK_SYS_P25)
++		return false;
++	if (s->cc > 15u || (s->nac != TRUNK_SYS_NAC_ANY && (s->nac > 0xFFFu || s->nac == 0xF7Eu || s->nac == 0xF7Fu)))
++		return false;
++	if (s->n == TRUNK_SYS_NEW)
++		return s->ctl_hz != 0;
++	return s->n < CODEPLUG_SYSTEMS_RUN;
++}
++
++trunk_add_result_t trunk_sys_add(const trunk_sys_t *s, uint16_t zone, uint16_t pos, uint16_t *number,
++				 zone_edit_result_t *zr)
++{
++	if (zr != NULL)
++		*zr = ZONE_EDIT_OK;
++	if (s->n != TRUNK_SYS_NEW || !trunk_sys_valid(s))
++		return TRUNK_ADD_BAD;
++	tsys_job = *s;
++	tsys_job.name[CODEPLUG_NAME_LEN] = 0;
++	return tsys_add(zone, pos, number, zr);
++}
++
++trunk_add_result_t trunk_sys_change(const trunk_sys_t *s)
++{
++	if (s->n == TRUNK_SYS_NEW || !trunk_sys_valid(s))
++		return TRUNK_ADD_BAD;
++	tsys_job = *s;
++	tsys_job.name[CODEPLUG_NAME_LEN] = 0;
++	return tsys_change();
++}
++
++int trunk_sys_list(trunk_sys_t *out, int max)
++{
++	int count = 0;
++	for (uint8_t n = 0; n < CODEPLUG_SYSTEMS_RUN && count < max; n++) {
++		codeplug_system_t h;
++		uint8_t b[CODEPLUG_SYS_HDR + 8u];	// the block's first 8 octets: CC; NAC (it needs the header's room more)
++		int len = codeplug_system(n, &h, b, 8u);
++		if (len < 0 || (h.type != TRUNK_SYS_T3 && h.type != TRUNK_SYS_P25))
++			continue;
++		trunk_sys_t *s = &out[count++];
++		memset(s, 0, sizeof *s);
++		s->n = n;
++		s->type = h.type;
++		s->listen_only = (h.flags & CODEPLUG_SYS_TX) == 0;
++		strncpy(s->name, h.name, CODEPLUG_NAME_LEN);
++		s->cc = len >= 5 ? (uint8_t)(b[4] & 0x0Fu) : 0u;
++		uint16_t nac = len >= 7 ? (uint16_t)(b[5] | b[6] << 8) : 0u;
++		s->nac = (nac & TSYS_P25_NAC_SET) ? (uint16_t)(nac & 0x0FFFu) : TRUNK_SYS_NAC_ANY;
++		codeplug_sys_entry_t e;
++		uint8_t body[TSYS_CHAN_BODY];
++		int at = -1;
++		while (codeplug_sys_entry_next(&at, n, CODEPLUG_ENTRY_CHANNEL, &e, body, sizeof body) >= 0) {
++			if ((e.flags & CODEPLUG_ENTRY_CONTROL) && e.len >= 6u) {
++				s->ctl_hz = tsys_rd32(&body[2]);
++				break;
++			}
++		}
++	}
++	return count;
++}
++#endif
+diff --git a/core/codeplug/trunk_add.h b/core/codeplug/trunk_add.h
+new file mode 100644
+index 0000000..3525e2b
+--- /dev/null
++++ b/core/codeplug/trunk_add.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Trunked systems written on the radio (WTDW, Tools > Trunked systems): a DMR Tier III or P25 trunked system added,
++// changed or deleted without the CPS. A system added is listen only and takes the system it hears first on its control
++// channel: its identity "any", its channels learned (docs/spec/dmr-trunking-codeplug.md 1-2, p25-codeplug.md 3), with
++// a channel of its kind put in a zone. Records as docs/spec/channel-modes.md 2 and 7. Runs on the storage task
++#ifndef TRUNK_ADD_H
++#define TRUNK_ADD_H
++
++#include <stdint.h>
++#include <stdbool.h>
++#include "codeplug/codeplug.h"
++#include "codeplug/zone_edit.h"
++
++#define TRUNK_SYS_T3		1u	// CODEPLUG_SYSTYPE_DMR_TRUNK
++#define TRUNK_SYS_P25		3u	// CODEPLUG_SYSTYPE_P25_TRUNK
++#define TRUNK_SYS_NAC_ANY	0xFFFFu
++#define TRUNK_SYS_NEW		0xFFu	// trunk_sys_t.n of one being added
++
++typedef struct {
++	uint8_t n;		// system number, TRUNK_SYS_NEW when adding
++	uint8_t type;		// TRUNK_SYS_*
++	uint8_t cc;		// Tier III: the control channel's color code
++	bool listen_only;	// the system's transmit side is off (read only: an added one always is)
++	uint16_t nac;		// P25: the control channel's NAC, TRUNK_SYS_NAC_ANY any
++	uint32_t ctl_hz;	// the first control channel's receive frequency, 0 none
++	char name[CODEPLUG_NAME_LEN + 1];
++} trunk_sys_t;
++
++typedef enum {
++	TRUNK_ADD_OK,
++	TRUNK_ADD_BAD,		// s out of range
++	TRUNK_ADD_SYSTEMS_FULL,	// the radio runs 8 systems (CODEPLUG_SYSTEMS_RUN)
++	TRUNK_ADD_NO_ROOM,	// no free entry or channel number
++	TRUNK_ADD_ZONE,		// the zone refused the channel (*zr why)
++	TRUNK_ADD_GONE,		// no system n of that type
++	TRUNK_ADD_FLASH,	// a write failed (nothing of an add is left behind)
++} trunk_add_result_t;
++
++// Whether s is in range: its type, CC 0-15, NAC 0-0xFFF (not 0xF7E / 0xF7F) or any, n a system number or new, and a
++// control channel when adding
++bool trunk_sys_valid(const trunk_sys_t *s);
++// Up to max systems of the two types into out, by number: how many
++int trunk_sys_list(trunk_sys_t *out, int max);
++// Add s (n TRUNK_SYS_NEW): its system record, its control channel and a channel of its kind at pos in zone (the zone's
++// size: last). *number (may be NULL): the channel's number. All or nothing
++trunk_add_result_t trunk_sys_add(const trunk_sys_t *s, uint16_t zone, uint16_t pos, uint16_t *number,
++				 zone_edit_result_t *zr);
++// Change system s->n: its name, CC or NAC and, when s->ctl_hz isn't 0, its first control channel
++trunk_add_result_t trunk_sys_change(const trunk_sys_t *s);
++// Delete system n, its secret and its entries; its channels keep their records with no system (receive only there)
++trunk_add_result_t trunk_sys_delete(uint8_t n);
++
++#endif
 diff --git a/core/config.h b/core/config.h
-index e709cc6..eb8914f 100644
+index e709cc6..1bf7dfe 100644
 --- a/core/config.h
 +++ b/core/config.h
 @@ -61,6 +61,9 @@
@@ -66,7 +438,19 @@ index e709cc6..eb8914f 100644
  #ifndef CONFIG_DMR_TRUNK_SUPL
  #define CONFIG_DMR_TRUNK_SUPL		CONFIG_DMR_TRUNK_TX
  #endif
-@@ -461,7 +464,7 @@
+@@ -401,6 +404,11 @@
+ #ifndef CONFIG_P25_TRUNK
+ #define CONFIG_P25_TRUNK		0
+ #endif
++// WTDW: Tools > Trunked systems: add, edit and delete a listen-only DMR Tier III or P25 trunked system on the radio,
++// no CPS (its records as docs/spec/channel-modes.md 7, a channel of the kind put in the zone in use)
++#ifndef CONFIG_TRUNK_ADD
++#define CONFIG_TRUNK_ADD		(CONFIG_ZONE_EDIT && (CONFIG_DMR_TRUNK || CONFIG_P25_TRUNK))
++#endif
+ #ifndef CONFIG_AIR_RAW
+ #define CONFIG_AIR_RAW			0
+ #endif
+@@ -461,7 +469,7 @@
  // The position service (core/position): the board GPS, a host's NMEA, the fixed position. Built for the GPS and for
  // everything that reports our position (DMR GPS Info, LRRP, APRS), so each works without the others
  #ifndef CONFIG_POSITION
@@ -75,7 +459,7 @@ index e709cc6..eb8914f 100644
  #endif
  // ... and its host source: NMEA from a computer comes in through APRS's host link and debug link command only
  #define CONFIG_POSITION_HOST		CONFIG_APRS
-@@ -501,6 +504,11 @@
+@@ -501,6 +509,11 @@
  #if CONFIG_DMR_TRUNK_TX && !CONFIG_DMR_TRUNK
  #error "CONFIG_DMR_TRUNK_TX needs CONFIG_DMR_TRUNK"
  #endif
@@ -1170,7 +1554,7 @@ index 712171c..e66e8e4 100644
  		case ACT_VOLUME:
  			if (!(ui_svc_features() & UI_FEAT_VOLUME))
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index e717187..7318f80 100644
+index e717187..f02fda8 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -92,6 +92,9 @@ extern const ui_scr_def_t ui_aprs_frame_screen, ui_aprs_scope_screen, ui_aprs_so
@@ -1191,35 +1575,408 @@ index e717187..7318f80 100644
  	it->flags |= UI_ITEM_FACTORY_HUB;
  	sbuf_t b;
  	sb_init(&b, it->value, sizeof it->value);
-@@ -7915,7 +7919,7 @@ static bool mixed_rx_start(void)
+@@ -2231,6 +2235,7 @@ uint8_t ui_menus_zones_moved(ui_frame_t *stack, uint8_t sp, uint32_t from, uint3
+ 
+ #define UI_KEY_TEXT (CONFIG_CHANNEL_EDIT && (CONFIG_AIR_AES || CONFIG_NXDN))
+ #define UI_CHMAP (CONFIG_CHANNEL_EDIT && CONFIG_NXDN)
++#define UI_TSYS (CONFIG_TRUNK_ADD && UI_KEY_TEXT)	// Tools > Trunked systems (WTDW)
+ #if CONFIG_CHANNEL_EDIT || CONFIG_APRS_AFSK || CONFIG_DMR_SMS || CONFIG_SATELLITE_TLE
+ // ======================= Text entry: keypad letters (ui.md 2.1) =======================
+ // Phone keypad: in ABC / abc, 2-9 cycle their letters, the digit, then the letters in the other case (ABC: A B C 2 a b
+@@ -2270,6 +2275,9 @@ enum { TEXT_NAME, TEXT_MESSAGE, TEXT_CALLSIGN,
+ #endif
+ #if UI_CHMAP
+ 	TEXT_VOICE_CH, TEXT_RX_FREQ,
++#endif
++#if UI_TSYS
++	TEXT_CTL_FREQ, TEXT_CC, TEXT_NAC,
+ #endif
+ 	TEXT_PREFIXES };
+ static uint8_t text_prefix;
+@@ -2414,6 +2422,11 @@ static void text_draw(void)
+ #if UI_CHMAP
+ 		[TEXT_VOICE_CH] = TRN(CHMAP_TEXT_NUMBER, "Voice ch no."),
+ 		[TEXT_RX_FREQ] = TRN(CHMAP_TEXT_FREQ, "RX freq, no point"),
++#endif
++#if UI_TSYS
++		[TEXT_CTL_FREQ] = TRN(TSYS_TEXT_FREQ, "Control freq, no point"),
++		[TEXT_CC] = TRN(TSYS_TEXT_CC, "Color code 0-15"),
++		[TEXT_NAC] = TRN(TSYS_TEXT_NAC, "NAC hex, empty any"),
+ #endif
+ 	};
+ 	static const char *const modes[TEXT_MODES] = { "ABC", "123", "abc" };
+@@ -2766,6 +2779,337 @@ static const ui_scr_def_t chmap_screen = {
+ 	.title = chmap_title, .enter = chmap_enter,
+ };
+ #endif
++
++#if UI_TSYS
++// Tools > Trunked systems (WTDW): the codeplug's DMR Tier III and P25 trunked systems. Row 1 adds one: its type, the
++// control channel's frequency, the CC (Tier III) or NAC (P25, empty = any) and a name. It is written listen only and
++// learns the rest (system code, channel plan, sites) from the control channel; a channel of it goes at the end of the
++// zone in use. OK on a system changes it, # twice deletes it
++#define TSYS_MAX	8	// CODEPLUG_SYSTEMS_RUN
++static ui_tsys_t tsys_rows[TSYS_MAX];
++static int tsys_n;
++static ui_tsys_t tsys_ed;		// the form's
++static int tsys_at;			// the row tsys_ed changes, -1 adding
++static int tsys_del = -1;		// the row a first # marked
++static char tsys_text[CODEPLUG_NAME_LEN + 1];
++
++enum { TE_TYPE, TE_FREQ, TE_CODE, TE_NAME, TE_SAVE, TE_COUNT };
++
++static void tsys_hz(sbuf_t *b, uint32_t hz)
++{
++	uint32_t frac = hz % 1000000u, digits = 6;
++	sb_u32(b, hz / 1000000u, 1);
++	sb_chr(b, '.');
++	while (digits > 4 && frac % 10u == 0) {
++		frac /= 10u;
++		digits--;
++	}
++	sb_u32(b, frac, (uint8_t)digits);
++}
++
++static const char *tsys_type_name(uint8_t type)
++{
++	return type == UI_TSYS_P25 ? "P25" : "Tier III";
++}
++
++static void tsys_enter(void)
++{
++	tsys_n = ui_svc_tsys_list(tsys_rows, TSYS_MAX);
++	tsys_del = -1;
++}
++
++static uint16_t tsys_count(void) { return (uint16_t)(tsys_n + 1); }
++
++static void tsys_item(uint16_t i, ui_item_t *it)
++{
++	sbuf_t b;
++	if (i == 0) {
++		str_copy(it->label, sizeof it->label, TR(TSYS_ROW_ADD, "+ Add trunked system"));
++		if (tsys_n >= TSYS_MAX)
++			it->flags |= UI_ITEM_DIM;
++		return;
++	}
++	const ui_tsys_t *t = &tsys_rows[i - 1u];
++	str_copy(it->label, sizeof it->label, t->name[0] ? t->name : tsys_type_name(t->type));
++	sb_init(&b, it->value, sizeof it->value);
++	if (tsys_del == (int)i - 1) {
++		sb_str(&b, TR(TSYS_VALUE_DELETE, "# again: delete"));
++		it->flags |= UI_ITEM_WARN;
++		return;
++	}
++	if (t->type == UI_TSYS_P25) {
++		sb_str(&b, "P25 ");
++		if (t->nac == UI_TSYS_NAC_ANY) {
++			sb_str(&b, TR(TSYS_VALUE_ANY, "Any"));
++		} else {
++			static const char hex[] = "0123456789ABCDEF";
++			sb_chr(&b, hex[(t->nac >> 8) & 0xFu]);
++			sb_chr(&b, hex[(t->nac >> 4) & 0xFu]);
++			sb_chr(&b, hex[t->nac & 0xFu]);
++		}
++	} else {
++		sb_str(&b, "T3 CC");
++		sb_u32(&b, t->cc, 1);
++	}
++}
++
++static void tsys_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	tsys_del = -1;
++	if (i == 0) {
++		if (tsys_n >= TSYS_MAX) {
++			ui_toast(TR(TSYS_ERR_SYSTEMS, "No room: 8 systems at most"));
++			return;
++		}
++		memset(&tsys_ed, 0, sizeof tsys_ed);
++		tsys_ed.n = UI_TSYS_NEW;
++		tsys_ed.type = UI_TSYS_T3;
++		tsys_ed.cc = 1;
++		tsys_ed.nac = UI_TSYS_NAC_ANY;
++		tsys_ed.listen_only = true;
++		tsys_at = -1;
++	} else {
++		tsys_at = (int)i - 1;
++		tsys_ed = tsys_rows[tsys_at];
++	}
++	ui_push(SCR_TSYS_EDIT, 0);
++}
++
++static void tsys_context(uint16_t i)
++{
++	if (i == 0 || i > (uint16_t)tsys_n)
++		return;
++	int at = (int)i - 1;
++	if (tsys_del != at) {
++		tsys_del = at;		// the first #: asks again on the row
++		ui_dirty();
++		return;
++	}
++	tsys_del = -1;
++	if (!ui_svc_tsys_delete(tsys_rows[at].n)) {
++		ui_toast(TR(QUICK_TOAST_KEY_BUSY, "Busy: try again"));
++		return;
++	}
++	memmove(&tsys_rows[at], &tsys_rows[at + 1], (size_t)(tsys_n - at - 1) * sizeof tsys_rows[0]);
++	tsys_n--;
++	ui_toast(TR(CHMAP_TOAST_DELETED, "Deleted"));
++	ui_dirty();
++}
++
++static const ui_scr_def_t tsys_screen = {
++	.name = "trunk-systems", .flags = SF_LIST | SF_FIELD, .prefix = TRN(TSYS_TITLE, "Trunked systems"),
++	.hint = TRN(TSYS_HINT, "OK edit  # delete  Back"),
++	.count = tsys_count, .item = tsys_item, .select = tsys_select, .context = tsys_context,
++	.enter = tsys_enter,
++};
++
++// --- The form ---
++static uint16_t tsys_ed_count(void) { return TE_COUNT; }
++
++static void tsys_ed_item(uint16_t i, ui_item_t *it)
++{
++	static const tr_id_t labels[TE_COUNT] = {
++		[TE_TYPE] = TRN(TSYS_LABEL_TYPE, "Type"), [TE_FREQ] = TRN(TSYS_LABEL_FREQ, "Control ch"),
++		[TE_CODE] = TRN(TSYS_LABEL_CC, "Color code"), [TE_NAME] = TRN(LABEL_NAME, "Name"),
++		[TE_SAVE] = TRN(TSYS_ROW_SAVE, "Save"),
++	};
++	sbuf_t b;
++	str_copy(it->label, sizeof it->label, i == TE_CODE && tsys_ed.type == UI_TSYS_P25 ? "NAC" :
++		i == TE_SAVE && tsys_at < 0 ? TR(TSYS_ROW_ADD_IT, "Add system") : tr(labels[i]));
++	item_num(it, (uint16_t)(i + 1u));
++	sb_init(&b, it->value, sizeof it->value);
++	switch (i) {
++	case TE_TYPE:
++		sb_str(&b, tsys_type_name(tsys_ed.type));
++		if (tsys_at >= 0)
++			it->flags |= UI_ITEM_DIM;	// a system keeps its type
++		break;
++	case TE_FREQ:
++		if (tsys_ed.ctl_hz != 0)
++			tsys_hz(&b, tsys_ed.ctl_hz);
++		else
++			sb_str(&b, TR(TSYS_VALUE_SET, "Set"));
++		break;
++	case TE_CODE:
++		if (tsys_ed.type == UI_TSYS_T3) {
++			sb_u32(&b, tsys_ed.cc, 1);
++		} else if (tsys_ed.nac == UI_TSYS_NAC_ANY) {
++			sb_str(&b, TR(TSYS_VALUE_ANY, "Any"));
++		} else {
++			static const char hex[] = "0123456789ABCDEF";
++			sb_chr(&b, hex[(tsys_ed.nac >> 8) & 0xFu]);
++			sb_chr(&b, hex[(tsys_ed.nac >> 4) & 0xFu]);
++			sb_chr(&b, hex[tsys_ed.nac & 0xFu]);
++		}
++		break;
++	case TE_NAME:
++		sb_str(&b, tsys_ed.name[0] ? tsys_ed.name : TR(TSYS_VALUE_AUTO, "Auto"));
++		break;
++	case TE_SAVE:
++		if (tsys_at < 0)
++			sb_str(&b, TR(TSYS_VALUE_LISTEN, "Listen only"));
++		break;
++	default:
++		break;
++	}
++}
++
++static void tsys_digits(uint8_t max, uint8_t prefix, void (*kept)(void))
++{
++	text_open(tsys_text, max, SCR_KEY_TEXT);
++	text_prefix = prefix;
++	text_done = kept;
++}
++
++static void tsys_freq_kept(void)
++{
++	// MHz then decimals: the digits padded to nine are hertz (4510125 = 451.012500 MHz)
++	size_t len = strlen(tsys_text);
++	uint32_t hz = 0;
++	bool ok = len >= 3 && len <= 9;
++	for (size_t i = 0; ok && i < 9; i++) {
++		char c = i < len ? tsys_text[i] : '0';
++		ok = c >= '0' && c <= '9';
++		hz = hz * 10u + (uint32_t)(c - '0');
++	}
++	if (!ok || hz < 100000000u) {
++		ui_toast(TR(CHMAP_TOAST_FREQ, "Type MHz and decimals, no point"));
++		return;
++	}
++	if (!board_in_band(hz, false)) {
++		ui_toast(TR(TSYS_ERR_BAND, "Not in the radio's bands"));
++		return;
++	}
++	tsys_ed.ctl_hz = hz;
++	ui_dirty();
++}
++
++static void tsys_code_kept(void)
++{
++	size_t len = strlen(tsys_text);
++	uint32_t v = 0;
++	bool hex = tsys_ed.type == UI_TSYS_P25;
++	if (hex && len == 0) {
++		tsys_ed.nac = UI_TSYS_NAC_ANY;
++		ui_dirty();
++		return;
++	}
++	bool ok = len >= 1 && len <= (hex ? 3u : 2u);
++	for (size_t i = 0; ok && i < len; i++) {
++		char c = tsys_text[i];
++		int d = c >= '0' && c <= '9' ? c - '0' : hex && c >= 'A' && c <= 'F' ? c - 'A' + 10 :
++			hex && c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
++		ok = d >= 0;
++		v = v * (hex ? 16u : 10u) + (uint32_t)d;
++	}
++	if (!ok || (!hex && v > 15u) || (hex && (v == 0xF7Eu || v == 0xF7Fu))) {
++		ui_toast(hex ? TR(TSYS_ERR_NAC, "NAC: 3 hex digits, empty any") : TR(TSYS_ERR_CC, "Color code: 0-15"));
++		return;
++	}
++	if (hex)
++		tsys_ed.nac = (uint16_t)v;
++	else
++		tsys_ed.cc = (uint8_t)v;
++	ui_dirty();
++}
++
++static void tsys_name_kept(void)
++{
++	ui_dirty();
++}
++
++static void tsys_save(void)
++{
++	const radio_view_t *v = ui_view();
++	if (tsys_ed.ctl_hz == 0) {
++		ui_frame()->focus = TE_FREQ;
++		ui_toast(TR(TSYS_ERR_NO_FREQ, "Set the control channel first"));
++		return;
++	}
++	if (tsys_ed.name[0] == 0) {
++		sbuf_t b;
++		sb_init(&b, tsys_ed.name, sizeof tsys_ed.name);
++		sb_str(&b, tsys_ed.type == UI_TSYS_P25 ? "P25 " : "T3 ");
++		tsys_hz(&b, tsys_ed.ctl_hz);
++	}
++	if (tsys_at < 0 && v->zone_size >= codeplug_zone_capacity()) {
++		ui_toast(TR(TSYS_ERR_ZONE, "This zone is full"));
++		return;
++	}
++	if (!ui_svc_tsys_put(&tsys_ed, v->zone_index, v->zone_size)) {
++		ui_toast(TR(QUICK_TOAST_KEY_BUSY, "Busy: try again"));
++		return;
++	}
++	if (tsys_at < 0) {
++		if (tsys_n < TSYS_MAX)
++			tsys_rows[tsys_n++] = tsys_ed;
++		ui_toast(TR(TSYS_TOAST_ADDED, "Added: last in this zone"));
++	} else {
++		tsys_rows[tsys_at] = tsys_ed;
++		ui_toast(TR(CHMAP_TOAST_SAVED, "Saved"));
++	}
++	ui_pop();
++	ui_dirty();
++}
++
++static void tsys_ed_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	sbuf_t b;
++	switch (i) {
++	case TE_TYPE:
++		if (tsys_at >= 0) {
++			ui_toast(TR(TSYS_ERR_TYPE, "Delete it to change its type"));
++			return;
++		}
++		tsys_ed.type = tsys_ed.type == UI_TSYS_T3 ? UI_TSYS_P25 : UI_TSYS_T3;
++		ui_dirty();
++		return;
++	case TE_FREQ:
++		sb_init(&b, tsys_text, sizeof tsys_text);
++		if (tsys_ed.ctl_hz != 0)
++			sb_u32(&b, tsys_ed.ctl_hz, 9);
++		tsys_digits(9, TEXT_CTL_FREQ, tsys_freq_kept);
++		return;
++	case TE_CODE:
++		sb_init(&b, tsys_text, sizeof tsys_text);
++		if (tsys_ed.type == UI_TSYS_T3) {
++			sb_u32(&b, tsys_ed.cc, 1);
++			tsys_digits(2, TEXT_CC, tsys_code_kept);
++		} else {
++			if (tsys_ed.nac != UI_TSYS_NAC_ANY) {
++				static const char hex[] = "0123456789ABCDEF";
++				sb_chr(&b, hex[(tsys_ed.nac >> 8) & 0xFu]);
++				sb_chr(&b, hex[(tsys_ed.nac >> 4) & 0xFu]);
++				sb_chr(&b, hex[tsys_ed.nac & 0xFu]);
++			}
++			tsys_digits(3, TEXT_NAC, tsys_code_kept);
++		}
++		return;
++	case TE_NAME:
++		ui_text_open(tsys_ed.name, CODEPLUG_NAME_LEN);
++		text_done = tsys_name_kept;
++		return;
++	case TE_SAVE:
++		tsys_save();
++		return;
++	default:
++		return;
++	}
++}
++
++static const char *tsys_ed_title(void)
++{
++	return tsys_at < 0 ? TR(TSYS_TITLE_NEW, "New") : tsys_ed.name;
++}
++
++static const ui_scr_def_t tsys_edit_screen = {
++	.name = "trunk-system", .flags = SF_LIST, .prefix = TRN(TSYS_TITLE_ONE, "Trunked system"),
++	.hint = TRN(TSYS_EDIT_HINT, "OK change  Back"),
++	.count = tsys_ed_count, .item = tsys_ed_item, .select = tsys_ed_select, .title = tsys_ed_title,
++};
++#endif
+ #if CONFIG_SATELLITE_TLE
+ static const ui_scr_def_t satellite_text_screen = {
+ 	.name = "satellite-tle-text", .flags = 0, .key = text_key_fn, .enter = text_enter, .draw = text_draw,
+@@ -7915,7 +8259,7 @@ static bool mixed_rx_start(void)
  // Internal tool IDs stay independent of the shortcuts assigned to visible rows.
  enum { T_SCAN, T_POSITION, T_HOTSPOT, T_USB_NET, T_SFR, T_ROAM, T_DIAG, T_APRS, T_BATTERY, T_ZONE_OFFER,
         T_ZONE_SCAN, T_RX_EXT, T_VFO_SCAN_LOW, T_VFO_SCAN_HIGH, T_TONE_SCAN, T_RSSI_GRAPH, T_MONITOR_SCAN, T_CW,
 -       T_SATELLITE, T_NXDN_CHMAP, T_COUNT };
-+       T_SATELLITE, T_NXDN_CHMAP, T_LOCATIONS, T_COUNT };
++       T_SATELLITE, T_NXDN_CHMAP, T_LOCATIONS, T_TRUNK_SYS, T_COUNT };
  
  // Defined with the generic settings groups below; appended to Tools so every existing tool keeps its number
  #if CONFIG_SCAN && CONFIG_UI_SETTINGS
-@@ -7961,6 +7965,8 @@ static bool tool_shown(uint16_t i)
+@@ -7961,6 +8305,10 @@ static bool tool_shown(uint16_t i)
  #endif
  	if (i == T_VFO_SCAN_LOW || i == T_VFO_SCAN_HIGH || i == T_ZONE_SCAN)
  		return false;
 +	if (i == T_LOCATIONS)
 +		return CONFIG_DMR_USBD_RX;
++	if (i == T_TRUNK_SYS)
++		return UI_TSYS;
  	return (i != T_DIAG || CONFIG_DIAG) && (i != T_BATTERY || board_volts() != BOARD_VOLTS_NONE) &&
  	       (i != T_RX_EXT || (CONFIG_RX_EXT && board.rx_ext_count != 0)) && i != T_ZONE_OFFER;
  }
-@@ -8023,6 +8029,9 @@ static void tools_item(uint16_t row, ui_item_t *it)
+@@ -8023,6 +8371,12 @@ static void tools_item(uint16_t row, ui_item_t *it)
  #endif
  #if UI_CHMAP
  		[T_NXDN_CHMAP] = TRN(CHMAP_TITLE, "Trunk table"),
 +#endif
 +#if CONFIG_DMR_USBD_RX
 +		[T_LOCATIONS] = TRN(LOC_TITLE, "Locations"),
++#endif
++#if UI_TSYS
++		[T_TRUNK_SYS] = TRN(TSYS_TITLE, "Trunked systems"),
  #endif
  	};
  	uint16_t i = tools_row(row);
-@@ -8069,6 +8078,12 @@ static void tools_item(uint16_t row, ui_item_t *it)
+@@ -8069,6 +8423,12 @@ static void tools_item(uint16_t row, ui_item_t *it)
  		if (!CONFIG_SFR)
  			it->flags |= UI_ITEM_DIM;
  		break;
@@ -1232,17 +1989,20 @@ index e717187..7318f80 100644
  	case T_BATTERY:
  		if (board_volts() == BOARD_VOLTS_SUPPLY) {
  			sb_volts(&b, ui_view()->supply_mv);
-@@ -8181,6 +8196,9 @@ static void tools_select(uint16_t row, bool hold)
+@@ -8181,6 +8541,12 @@ static void tools_select(uint16_t row, bool hold)
  	case T_ZONE_OFFER: ui_push(SCR_OFFER, 0); break;
  #if CONFIG_SATELLITE_TLE
  	case T_SATELLITE: ui_push(SCR_SATELLITE_PASSES, 0); break;
 +#endif
 +#if CONFIG_DMR_USBD_RX
 +	case T_LOCATIONS: ui_push(SCR_LOCATIONS, 0); break;
++#endif
++#if UI_TSYS
++	case T_TRUNK_SYS: ui_push(SCR_TSYS, 0); break;
  #endif
  	default: break;
  	}
-@@ -9058,9 +9076,11 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
+@@ -9058,9 +9424,11 @@ static const tr_id_t n_backlight[] = { TRX(SET_VALUE_BACKLIGHT_5S_20S, "5s/20s")
  };
  #if CONFIG_UI_COLOR
  #if CONFIG_UI_KAWAII
@@ -1257,7 +2017,7 @@ index e717187..7318f80 100644
  #endif
  static const int16_t v_theme[] = { UI_THEME_DARK, UI_THEME_LIGHT, UI_THEME_HIGH_CONTRAST, UI_THEME_NIGHT,
  	UI_THEME_BLACK_ORANGE };
-@@ -9073,6 +9093,15 @@ static const tr_id_t n_theme[] = {
+@@ -9073,6 +9441,15 @@ static const tr_id_t n_theme[] = {
  	TRN(SET_VALUE_THEME_LIGHT, "Light"),
  	TRN(SET_VALUE_THEME_HIGH_CONTRAST, "High contrast"), TRN(SET_VALUE_THEME_NIGHT, "Night (red)"),
  	TRN(SET_VALUE_THEME_BLACK_ORANGE, "Black/orange") };
@@ -1273,7 +2033,7 @@ index e717187..7318f80 100644
  static const int16_t v_accent[] = { UI_ACCENT_DEFAULT, UI_ACCENT_RED, UI_ACCENT_ORANGE, UI_ACCENT_YELLOW, UI_ACCENT_TEAL,
  				     UI_ACCENT_BLUE, UI_ACCENT_PURPLE, UI_ACCENT_PINK };
  static const tr_id_t n_accent[] = { TRN(VALUE_DEFAULT, "Default"), TRN(SET_VALUE_ACCENT_RED, "Red"),
-@@ -9136,6 +9165,9 @@ static const int16_t v_keyfn_press[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_MONITO
+@@ -9136,6 +9513,9 @@ static const int16_t v_keyfn_press[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_MONITO
  #if CONFIG_YSF
  					 KEYFN_DGID_UP, KEYFN_DGID_DOWN,
  #endif
@@ -1283,7 +2043,7 @@ index e717187..7318f80 100644
  };
  static const tr_id_t n_keyfn_press[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN_VALUE_NOTHING, "Nothing"),
  	TRN(KEYFN_VALUE_MONITOR, "Monitor"), TRN(KEYFN_VALUE_TALK_TARGET, "Talk target"),
-@@ -9165,6 +9197,9 @@ static const tr_id_t n_keyfn_press[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYF
+@@ -9165,6 +9545,9 @@ static const tr_id_t n_keyfn_press[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYF
  #if CONFIG_YSF
  					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
  #endif
@@ -1293,7 +2053,7 @@ index e717187..7318f80 100644
  };
  static const int16_t v_keyfn_hold[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_TALK_TARGET, KEYFN_POWER, KEYFN_ZONE_UP,
  					KEYFN_ZONE_DOWN, KEYFN_SCAN,
-@@ -9188,6 +9223,9 @@ static const int16_t v_keyfn_hold[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_TALK_TA
+@@ -9188,6 +9571,9 @@ static const int16_t v_keyfn_hold[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_TALK_TA
  #if CONFIG_YSF
  					KEYFN_DGID_UP, KEYFN_DGID_DOWN,
  #endif
@@ -1303,7 +2063,7 @@ index e717187..7318f80 100644
  };
  static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN_VALUE_NOTHING, "Nothing"),
  	TRN(KEYFN_VALUE_TALK_TARGET, "Talk target"), TRN(KEYFN_VALUE_POWER_LEVEL, "Power level"),
-@@ -9216,6 +9254,9 @@ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN
+@@ -9216,6 +9602,9 @@ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN
  #if CONFIG_YSF
  					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
  #endif
@@ -1313,7 +2073,7 @@ index e717187..7318f80 100644
  };
  #endif
  static const int16_t v_updown[] = { 0, 1, 2 };
-@@ -9387,6 +9428,8 @@ static const set_item_t s_display[] = {
+@@ -9387,6 +9776,8 @@ static const set_item_t s_display[] = {
  	TOGGLE(TRN(SET_LABEL_HOME_ZONE, "Zone name on Home"), "display current zone name", UI_SET_HOME_ZONE),
  #if CONFIG_UI_COLOR
  	LIST(TRN(SET_LABEL_HOME_TEXT_COLOR, "Home text color"), "home foreground", UI_SET_HOME_TEXT_COLOR, v_accent, n_accent),
@@ -1322,7 +2082,7 @@ index e717187..7318f80 100644
  #endif
  #if CONFIG_DUAL_WATCH
  	TOGGLE(TRN(SET_LABEL_HOME_COMPACT_DUAL, "Hide second watch pane"), "compact display dual watch", UI_SET_HOME_COMPACT_DUAL),
-@@ -9823,6 +9866,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
+@@ -9823,6 +10214,10 @@ static void set_value_text(const set_item_t *s, int32_t v, char *out, size_t len
  		break;
  	case ST_LIST:
  #if CONFIG_UI_KAWAII
@@ -1333,7 +2093,7 @@ index e717187..7318f80 100644
  		if (s->id == UI_SET_THEME && v == 0 && ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != 0) {
  			sb_str(&b, TR(SET_VALUE_THEME_DARK, "Dark"));
  			break;
-@@ -9991,6 +10038,11 @@ static const char *set_why_not(const set_item_t *s)
+@@ -9991,6 +10386,11 @@ static const char *set_why_not(const set_item_t *s)
  	if (s->type == ST_ACTION)
  		return NULL;
  	switch (s->id) {
@@ -1345,7 +2105,7 @@ index e717187..7318f80 100644
  	case UI_SET_VOICE_PROMPTS:
  		return TR(WHY_VOICE_PROMPTS_NOT_IN_BUILD, "Voice prompts: not in this build");
  	case UI_SET_TALK_PERMIT:
-@@ -10028,14 +10080,22 @@ static const char *set_why_not(const set_item_t *s)
+@@ -10028,14 +10428,22 @@ static const char *set_why_not(const set_item_t *s)
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_HOME_TEXT_COLOR:
@@ -1369,7 +2129,7 @@ index e717187..7318f80 100644
  		return NULL;
  	case UI_SET_VOX_LEVEL:
  	case UI_SET_VOX_TAIL_MS:
-@@ -11132,6 +11192,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+@@ -11132,6 +11540,9 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
  	[SCR_ABOUT] = &about_screen,
  #if CONFIG_POSITION
  	[SCR_FIXED_POS] = &ui_fixed_pos_screen,
@@ -1379,11 +2139,28 @@ index e717187..7318f80 100644
  #endif
  	[SCR_VOLUME] = &volume_screen, [SCR_LANGUAGE] = &lang_screen,
  #if CONFIG_STARTUP_PIN
+@@ -11196,6 +11607,10 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if UI_KEY_TEXT
+ 	[SCR_KEY_TEXT] = &key_text_screen,
+ #endif
++#if UI_TSYS
++	[SCR_TSYS] = &tsys_screen,
++	[SCR_TSYS_EDIT] = &tsys_edit_screen,
++#endif
+ #if UI_CHMAP
+ 	[SCR_NXDN_CHMAP] = &chmap_screen,
+ #endif
 diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
-index 5ba9858..7f4d13f 100644
+index 5ba9858..e350e39 100644
 --- a/core/ui/ui_nav.h
 +++ b/core/ui/ui_nav.h
-@@ -87,6 +87,10 @@ typedef enum {
+@@ -83,10 +83,15 @@ typedef enum {
+ 	SCR_KEY_TEXT,			// a key or a number typed on the radio (Quick settings VFO key: *; Trunk table)
+ #endif
+ #if CONFIG_CHANNEL_EDIT && CONFIG_NXDN
+-	SCR_NXDN_CHMAP,			// Tools, Trunk table: an NXDN trunked channel's voice channel table
++	SCR_NXDN_CHMAP,
++	SCR_TSYS, SCR_TSYS_EDIT,		// Tools > Trunked systems: the list; one added or changed (WTDW)			// Tools, Trunk table: an NXDN trunked channel's voice channel table
  #endif
  #if CONFIG_MONITOR_SCAN
  	SCR_AUTO_SITE,
@@ -2257,7 +3034,7 @@ index e0bbe7d..dc13453 100644
  
  typedef struct {
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
-index b533699..be13eac 100644
+index b533699..e910629 100644
 --- a/core/ui/ui_svc.h
 +++ b/core/ui/ui_svc.h
 @@ -25,6 +25,9 @@
@@ -2308,6 +3085,31 @@ index b533699..be13eac 100644
  
  // UI_SET_ACCENT values: the theme's own highlight (blue), or one of seven. Color displays only
  enum {
+@@ -586,6 +606,24 @@ bool ui_svc_dstar_message(char text[DSTAR_MESSAGE_CHARS + 1], bool save);
+ int ui_svc_nxdn_chmap_get(uint16_t channel, nxdn_chmap_t *e, int max);
+ bool ui_svc_nxdn_chmap_put(uint16_t channel, const nxdn_chmap_t *e, int n);
+ #endif
++
++#if CONFIG_TRUNK_ADD
++#include "codeplug/trunk_add.h"
++// Tools > Trunked systems (WTDW): the codeplug's trunked systems, and one added, changed or deleted on the radio
++#define UI_TSYS_T3		TRUNK_SYS_T3
++#define UI_TSYS_P25		TRUNK_SYS_P25
++#define UI_TSYS_NAC_ANY		TRUNK_SYS_NAC_ANY
++#define UI_TSYS_NEW		TRUNK_SYS_NEW
++typedef trunk_sys_t ui_tsys_t;
++// Up to max systems of the two types into out, by number: how many
++int ui_svc_tsys_list(ui_tsys_t *out, int max);
++// Write s as a storage job. Adding (n UI_TSYS_NEW): a listen-only system that learns the rest from its control
++// channel, and a channel of its kind at the end of zone `zone` (pos = the zone's size). Changing: its name, its first
++// control channel and CC / NAC. False when busy or s is out of range
++bool ui_svc_tsys_put(const ui_tsys_t *s, uint16_t zone, uint16_t pos);
++// Delete system n and its entries; channels on it are left with no system (receive only on their frequency)
++bool ui_svc_tsys_delete(uint8_t n);
++#endif
+ #if CONFIG_AIR_AES
+ // A traffic key typed on the radio (Quick settings, VFO key: *), written to the radio's own keyring (system none) as the
+ // CPS writes it: the record with the same algorithm and ID is replaced, else a free one taken. false: busy, not posted
 diff --git a/core/ui/ui_svc_position.c b/core/ui/ui_svc_position.c
 index b1b507c..18285d3 100644
 --- a/core/ui/ui_svc_position.c
@@ -2364,10 +3166,20 @@ index c1deea5..7eaffd2 100644
  		rs.scan_lo_hz = value > 0 ? (uint32_t)value : 0;
  		break;
 diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
-index 0ad613c..0da6789 100644
+index 0ad613c..3116627 100644
 --- a/core/ui/ui_svc_storage.c
 +++ b/core/ui/ui_svc_storage.c
-@@ -320,7 +320,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+@@ -50,6 +50,9 @@
+ #include "position/position.h"
+ #endif
+ #include "codeplug/codeplug_tag.h"
++#if CONFIG_TRUNK_ADD
++#include "codeplug/codeplug_records.h"
++#endif
+ #if CONFIG_P25
+ #include "p25/p25_codeplug.h"
+ #include "radio/radio_p25.h"
+@@ -320,7 +323,9 @@ int32_t ui_svc_setting_get(uint8_t id)
  #if CONFIG_UI_KAWAII
  	case UI_SET_CLASSIC_STYLE:
  		settings_read(&st);
@@ -2378,7 +3190,7 @@ index 0ad613c..0da6789 100644
  	case UI_SET_HOME_NAME_FIRST:
  		settings_read(&st);
  		return st.home_name_first == 1;
-@@ -340,6 +342,12 @@ int32_t ui_svc_setting_get(uint8_t id)
+@@ -340,6 +345,12 @@ int32_t ui_svc_setting_get(uint8_t id)
  	case UI_SET_HOME_TEXT_COLOR:
  		settings_read(&st);
  		return st.home_text_color < UI_ACCENT_COUNT ? st.home_text_color : UI_ACCENT_DEFAULT;
@@ -2391,7 +3203,7 @@ index 0ad613c..0da6789 100644
  	case UI_SET_THEME:
  		settings_read(&st);
  		return settings_theme(&st);
-@@ -393,6 +401,9 @@ int32_t ui_svc_setting_get(uint8_t id)
+@@ -393,6 +404,9 @@ int32_t ui_svc_setting_get(uint8_t id)
  	case UI_SET_DMR_ROGER:
  		radio_get_settings(&rs);
  		return rs.dmr_roger;
@@ -2401,7 +3213,7 @@ index 0ad613c..0da6789 100644
  	case UI_SET_CALL_END_TONE:
  	case UI_SET_TOT_WARN_TONE:
  	case UI_SET_BATTERY_TONE:
-@@ -536,6 +547,7 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+@@ -536,6 +550,7 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
  	case UI_SET_ZONE_SCAN_DWELL:
  	case UI_SET_SCAN_DELAY_MS:
  	case UI_SET_DMR_ROGER:
@@ -2409,7 +3221,7 @@ index 0ad613c..0da6789 100644
  #if CONFIG_SFR
  	case UI_SET_SFR_RX:
  #endif
-@@ -586,7 +598,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+@@ -586,7 +601,8 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
  #if CONFIG_UI_KAWAII
  	case UI_SET_CLASSIC_STYLE:
  		st = settings_begin();
@@ -2419,7 +3231,7 @@ index 0ad613c..0da6789 100644
  		settings_end(hal_millis());
  		return true;
  	case UI_SET_HOME_NAME_FIRST:
-@@ -620,6 +633,15 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
+@@ -620,6 +636,15 @@ bool ui_svc_setting_set(uint8_t id, int32_t value)
  		st->home_text_color = (uint8_t)clamp16(value, 0, UI_ACCENT_COUNT - 1);
  		settings_end(hal_millis());
  		return true;
@@ -2435,6 +3247,71 @@ index 0ad613c..0da6789 100644
  	case UI_SET_THEME:
  	case UI_SET_ACCENT:
  	case UI_SET_STRIP:
+@@ -1145,6 +1170,64 @@ bool ui_svc_nxdn_chmap_put(uint16_t channel, const nxdn_chmap_t *e, int n)
+ }
+ #endif
+ 
++#if CONFIG_TRUNK_ADD
++// --- Tools > Trunked systems (WTDW): written by core/codeplug/trunk_add.c on this task ---
++static tr_id_t zone_edit_text(zone_edit_result_t r);
++static trunk_sys_t tsys_job;
++static uint16_t tsys_zone, tsys_pos;
++static uint8_t tsys_del;
++
++static void tsys_report(trunk_add_result_t r, zone_edit_result_t zr)
++{
++	switch (r) {
++	case TRUNK_ADD_OK: break;
++	case TRUNK_ADD_SYSTEMS_FULL: save_failed(TRN(TSYS_ERR_SYSTEMS, "No room: 8 systems at most")); break;
++	case TRUNK_ADD_NO_ROOM: save_failed(TRN(TSYS_ERR_ROOM, "No room for its channel")); break;
++	case TRUNK_ADD_GONE: save_failed(TRN(TSYS_ERR_GONE, "That system is gone")); break;
++	case TRUNK_ADD_ZONE: save_failed(zone_edit_text(zr)); break;
++	default: save_failed(TRN(STORE_ERR_CODEPLUG_WRITE, "Couldn't write the codeplug: not saved")); break;
++	}
++}
++
++static void tsys_put_job(void *ctx)
++{
++	(void)ctx;
++	zone_edit_result_t zr = ZONE_EDIT_OK;
++	tsys_report(tsys_job.n == TRUNK_SYS_NEW ? trunk_sys_add(&tsys_job, tsys_zone, tsys_pos, NULL, &zr) :
++		trunk_sys_change(&tsys_job), zr);
++}
++
++static void tsys_delete_job(void *ctx)
++{
++	(void)ctx;
++	tsys_report(trunk_sys_delete(tsys_del), ZONE_EDIT_OK);
++}
++
++int ui_svc_tsys_list(ui_tsys_t *out, int max)
++{
++	return trunk_sys_list(out, max);
++}
++
++bool ui_svc_tsys_put(const ui_tsys_t *s, uint16_t zone, uint16_t pos)
++{
++	if (job_busy() || !trunk_sys_valid(s) || (s->n == TRUNK_SYS_NEW && !board_in_band(s->ctl_hz, false)))
++		return false;
++	tsys_job = *s;
++	tsys_job.name[CODEPLUG_NAME_LEN] = 0;
++	tsys_zone = zone;
++	tsys_pos = pos;
++	return storage_job_post(tsys_put_job, NULL);
++}
++
++bool ui_svc_tsys_delete(uint8_t n)
++{
++	if (job_busy() || n >= CODEPLUG_SYSTEMS_RUN)
++		return false;
++	tsys_del = n;
++	return storage_job_post(tsys_delete_job, NULL);
++}
++#endif
++
+ #if CONFIG_AIR_AES
+ #define TRAFFIC_HDR	5u	// codeplug_records.h CODEPLUG_TRAFFIC_HDR: system, algorithm, ID (2), flags
+ #define TRAFFIC_SLOTS	0x400u	// keys 0x1900-0x1CFF
 diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
 index 0231f80..a5073e6 100644
 --- a/core/ui/ui_svc_stub.c
@@ -2958,6 +3835,36 @@ index 7c026d9..be1a012 100644
  	ACT_COUNT
  } input_action_t;
  
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index eb47135..972b056 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -383,7 +383,7 @@ RCORE   := radioCoreTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_ke
+            $(CORE)/hotspot/hotspotSfr.c $(CORE)/dmr/sfrRunner.c $(CORE)/dmr/sfr.c \
+            $(CORE)/ui/ui_svc_radio.c $(CORE)/ui/ui_svc_storage.c $(CORE)/ui/ui_svc_data.c $(CORE)/ui/fmt.c \
+            $(CORE)/ui/ui_svc_emergency.c $(CORE)/input/keyassign.c sim/sim_flash.c \
+-           $(CORE)/debuglink/debuglink_view_radio.c $(CORE)/debuglink/dl_fmt.c $(CORE)/codeplug/zone_edit.c \
++           $(CORE)/debuglink/debuglink_view_radio.c $(CORE)/debuglink/dl_fmt.c $(CORE)/codeplug/zone_edit.c $(CORE)/codeplug/trunk_add.c \
+            $(CORE)/radio/pa_sweep.c $(CORE)/radio/pa_keyrun.c \
+            $(POSLIB) $(CORE)/ui/ui_svc_position.c $(CORE)/ui/i18n.c
+ 
+@@ -1927,6 +1927,16 @@ run-t3cp: t3CodeplugTest
+ 	./t3CodeplugTest
+ .PHONY: run-t3cp
+ 
++# Trunked systems written on the radio (core/codeplug/trunk_add.c, WTDW Tools > Trunked systems), loaded back by the
++# Tier III and P25 codeplug readers
++TRUNKADD := trunkAddTest.c $(CORE)/codeplug/trunk_add.c $(CORE)/radio/radio_trunk.c $(CORE)/radio/radio_trunk_cp.c \
++	    $(CORE)/codeplug/codeplug_records.c $(CORE)/codeplug/codeplug_talk.c $(CORE)/p25/p25_codeplug.c $(ZEDIT)
++TESTS   += trunkAddTest
++
++trunkAddTest: $(TRUNKADD) $(wildcard $(CORE)/codeplug/*.h $(CORE)/radio/radio_trunk.h $(CORE)/p25/*.h)
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -I. -Wshadow -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_TRUNK_ADD=1 \
++		-o $@ $(TRUNKADD)
++
+ t3MsTest: t3MsTest.c $(T3PDU) $(CORE)/dmr/trunk/t3_ms.c $(wildcard $(CORE)/dmr/trunk/*.h)
+ 	$(CC) $(CFLAGS) -o $@ t3MsTest.c $(T3PDU) $(CORE)/dmr/trunk/t3_ms.c
+ run: run-t3ms
 diff --git a/tests/host/gfxTest.c b/tests/host/gfxTest.c
 index e72dd51..a040307 100644
 --- a/tests/host/gfxTest.c
@@ -3012,10 +3919,27 @@ index 514180f..05affa8 100644
  #endif
  
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 3afd961..3349fda 100644
+index 3afd961..5f3a5e1 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -14468,6 +14468,263 @@ static void test_monitor_air(void)
+@@ -4579,6 +4579,16 @@ bool codeplug_delete_channel(uint16_t n)
+ 	return true;
+ }
+ 
++// The lowest unused number (Tools > Trunked systems puts its new channel there), 0 when none
++uint16_t codeplug_free_channel(void)
++{
++	for (uint16_t n = 1; n <= NCH; n++) {
++		if (!used[n])
++			return n;
++	}
++	return 0;
++}
++
+ // Zone writes (the zone editor's job, zone_edit.c on these fakes)
+ static int zone_writes;
+ static uint16_t zone_written;
+@@ -14468,6 +14478,263 @@ static void test_monitor_air(void)
  }
  #endif
  
@@ -3279,7 +4203,7 @@ index 3afd961..3349fda 100644
  int main(int argc, char **argv)
  {
  #if CONFIG_CW
-@@ -14557,6 +14814,12 @@ int main(int argc, char **argv)
+@@ -14557,6 +14824,12 @@ int main(int argc, char **argv)
  	test_t3_stun_kept();
  	test_t3_kill_kept();
  	test_t3_poll();
@@ -3293,7 +4217,7 @@ index 3afd961..3349fda 100644
  	test_t3_ip_advice();
  	test_t3_supl();
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index ff1dd66..5bea1a8 100644
+index ff1dd66..dca7108 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
 @@ -70,6 +70,7 @@
@@ -3327,7 +4251,71 @@ index ff1dd66..5bea1a8 100644
  	if (id < UI_SET_RAM_COUNT || id >= UI_SET_COUNT)
  		return ui_svc_ram_set(id, value);
  	sim_late[id - UI_SET_RAM_COUNT] = value;
-@@ -2871,6 +2881,39 @@ static const ui_gps_sat_t sim_sats[] = {
+@@ -978,6 +988,63 @@ bool ui_svc_nxdn_chmap_put(uint16_t channel, const nxdn_chmap_t *e, int n)
+ 	return true;
+ }
+ #endif
++#if CONFIG_TRUNK_ADD
++// Trunked systems the UI adds, changes and deletes (Tools > Trunked systems): two from a CPS to start
++static const ui_tsys_t sim_tsys_start[2] = {
++	{ .n = 0, .type = UI_TSYS_T3, .cc = 1, .listen_only = false, .nac = UI_TSYS_NAC_ANY, .ctl_hz = 451012500u,
++	  .name = "WTDW Jackson" },
++	{ .n = 1, .type = UI_TSYS_P25, .cc = 0, .listen_only = true, .nac = 0x293, .ctl_hz = 769306250u,
++	  .name = "TACN Madison" },
++};
++static ui_tsys_t sim_tsys[8];
++static int sim_tsys_n = -1;
++
++static void sim_tsys_reset(void)
++{
++	memset(sim_tsys, 0, sizeof sim_tsys);
++	memcpy(sim_tsys, sim_tsys_start, sizeof sim_tsys_start);
++	sim_tsys_n = 2;
++}
++
++int ui_svc_tsys_list(ui_tsys_t *out, int max)
++{
++	if (sim_tsys_n < 0)
++		sim_tsys_reset();
++	int n = sim_tsys_n < max ? sim_tsys_n : max;
++	memcpy(out, sim_tsys, (size_t)n * sizeof *out);
++	return n;
++}
++
++bool ui_svc_tsys_put(const ui_tsys_t *s, uint16_t zone, uint16_t pos)
++{
++	(void)zone;
++	(void)pos;
++	for (int i = 0; i < sim_tsys_n; i++) {
++		if (s->n != UI_TSYS_NEW && sim_tsys[i].n == s->n) {
++			sim_tsys[i] = *s;
++			return true;
++		}
++	}
++	if (sim_tsys_n >= 8)
++		return false;
++	sim_tsys[sim_tsys_n] = *s;
++	sim_tsys[sim_tsys_n].n = (uint8_t)sim_tsys_n;
++	sim_tsys_n++;
++	return true;
++}
++
++bool ui_svc_tsys_delete(uint8_t n)
++{
++	for (int i = 0; i < sim_tsys_n; i++) {
++		if (sim_tsys[i].n == n) {
++			memmove(&sim_tsys[i], &sim_tsys[i + 1], (size_t)(sim_tsys_n - i - 1) * sizeof sim_tsys[0]);
++			sim_tsys_n--;
++			return true;
++		}
++	}
++	return false;
++}
++#endif
+ // Keys typed on the radio (ui_svc_traffic_key): found by codeplug_key_step beside the fixed ones
+ static struct { uint8_t alg, len; uint16_t id; } sim_typed_keys[8];
+ static uint8_t sim_typed_n;
+@@ -2871,6 +2938,39 @@ static const ui_gps_sat_t sim_sats[] = {
  };
  #define SIM_SATS	(sizeof(sim_sats) / sizeof(sim_sats[0]))
  
@@ -3367,7 +4355,7 @@ index ff1dd66..5bea1a8 100644
  bool ui_svc_position(ui_position_t *out)
  {
  	memset(out, 0, sizeof(*out));
-@@ -3045,6 +3088,11 @@ static void advance(uint32_t ms)
+@@ -3045,6 +3145,11 @@ static void advance(uint32_t ms)
  
  void sim_reset(const sim_geom_t *g, sim_map_t map)
  {
@@ -3379,7 +4367,7 @@ index ff1dd66..5bea1a8 100644
  	emergency_on = false;
  	sim_foreign = sim_held = false;
  	disp.width = g->w;
-@@ -3178,12 +3226,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+@@ -3178,12 +3283,14 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
  	ui_svc_setting_set(UI_SET_HINTS, 1);
  	ui_svc_setting_set(UI_SET_LARGE_TEXT, 0);
  #if CONFIG_UI_KAWAII
@@ -3395,7 +4383,17 @@ index ff1dd66..5bea1a8 100644
  	ui_svc_setting_set(UI_SET_HOME_COMPACT_DUAL, 0);
  	ui_svc_setting_set(UI_SET_BRIGHTNESS, 100);
  	ui_svc_setting_set(UI_SET_TOT_S, 180);
-@@ -3930,6 +3980,12 @@ static bool run_token(char *t, char *err, size_t len)
+@@ -3251,6 +3358,9 @@ void sim_reset(const sim_geom_t *g, sim_map_t map)
+ 	sim_am_mask = 0;
+ 	memset(&crash_sim, 0, sizeof crash_sim);
+ 	memset(&zs_sim, 0, sizeof zs_sim);
++#if CONFIG_TRUNK_ADD
++	sim_tsys_n = -1;
++#endif
+ 	ptt_blocked = false;
+ 	ui_app_init();
+ 	presses = 0;
+@@ -3930,6 +4040,12 @@ static bool run_token(char *t, char *err, size_t len)
  		serial++;
  		return true;
  	}
@@ -3408,16 +4406,237 @@ index ff1dd66..5bea1a8 100644
  	if (strcmp(t, "t3cli") == 0) {		// the next call from the PSTN gateway gives this caller's number
  		snprintf(t3_cli_digits, sizeof t3_cli_digits, "%s", arg != NULL ? arg : "");
  		return true;
+diff --git a/tests/host/trunkAddTest.c b/tests/host/trunkAddTest.c
+new file mode 100644
+index 0000000..daa79bf
+--- /dev/null
++++ b/tests/host/trunkAddTest.c
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Trunked systems written on the radio (core/codeplug/trunk_add.c, Tools > Trunked systems) on a simulated NOR flash:
++// a Tier III and a P25 system added as the radio core then loads them (radio_t3_load, p25_trunk_load): listen only,
++// identity any, learning, the control channel, the CC or NAC, a channel of the kind last in the zone; one changed; one
++// deleted with its channels left on no system; the 8 systems the radio runs; values out of range refused
++#include <stdio.h>
++#include <string.h>
++#include "codeplug/codeplug.h"
++#include "codeplug/codeplug_kv.h"
++#include "codeplug/codeplug_tag.h"
++#include "codeplug/codeplug_records.h"
++#include "codeplug/trunk_add.h"
++#include "codeplug/zone_edit.h"
++#include "storage/storage.h"
++#include "radio/radio_trunk.h"
++#include "dmr/trunk/t3_ms.h"
++#include "p25/p25_codeplug.h"
++#include "sim/sim_flash.h"
++
++static int failures, checks;
++
++#define CHECK(cond) do { checks++; if (!(cond)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++	failures++; } } while (0)
++
++void storage_lock(void) {}
++void storage_unlock(void) {}
++void storage_quick_lock(void) {}
++void storage_quick_unlock(void) {}
++
++#define FLASH_SIZE	0x200000u
++
++static const hal_flash_map_t map = {
++	.settings_addr = 0x11000u, .settings_size = 0x8000u, .journal_addr = 0x19000u,
++	.openfw_eeprom = 0x000000u, .openfw_flash = 0x020000u, .openfw_end = FLASH_SIZE,
++	.calibration_addr = 0x10000u, .calibration_size = 0x200u,
++};
++
++static band_t bands[] = { { 136000000, 174000000, true }, { 400000000, 480000000, true } };
++
++const board_t board = { .name = "test", .bands = bands, .band_count = 2, .power_count = 9, .flash = &sim_flash };
++
++static void fresh(void)
++{
++	sim_flash_create(FLASH_SIZE, &map);
++	CHECK(storage_init());
++	codeplug_init();
++	// A stored zone holding channel 1, so the system's channel goes in after it
++	zone_t z;
++	memset(&z, 0, sizeof z);
++	strcpy(z.name, "Home");
++	z.count = 1;
++	z.channels[0] = 1;
++	CHECK(zone_edit_create(&z, NULL) == ZONE_EDIT_OK);
++}
++
++static trunk_sys_t sys(uint8_t type, uint32_t hz, uint8_t cc, uint16_t nac, const char *name)
++{
++	trunk_sys_t s;
++	memset(&s, 0, sizeof s);
++	s.n = TRUNK_SYS_NEW;
++	s.type = type;
++	s.ctl_hz = hz;
++	s.cc = cc;
++	s.nac = nac;
++	strcpy(s.name, name);
++	return s;
++}
++
++static uint16_t zone_size(void)
++{
++	zone_t z;
++	return codeplug_zone(0, &z) ? z.count : 0;
++}
++
++static void test_t3_add(void)
++{
++	fresh();
++	trunk_sys_t s = sys(TRUNK_SYS_T3, 451012500u, 3, TRUNK_SYS_NAC_ANY, "Club T3");
++	uint16_t number = 0, size = zone_size(), free_number = codeplug_free_channel();
++	zone_edit_result_t zr;
++	CHECK(trunk_sys_add(&s, 0, size, &number, &zr) == TRUNK_ADD_OK && zr == ZONE_EDIT_OK);
++	CHECK(number == free_number && number != 0);
++
++	// What the radio core runs
++	radio_t3_setup_t t;
++	CHECK(radio_t3_load(0, &t));
++	CHECK(t.cfg.nctrl == 1 && t.cfg.ctrl[0].rx_hz == 451012500u && t.cfg.ctrl[0].cc == 0xFF);
++	CHECK(t.cc == 3);
++	CHECK((t.cfg.opts & T3_OPT_LISTEN_ONLY) && (t.cfg.opts & T3_OPT_LEARN_SYSCODE) && (t.cfg.opts & T3_OPT_MONITOR));
++	CHECK(t.cfg.plan.learn && t.cfg.plan.fixed.base_hz == 0);
++	CHECK(t.cfg.auth.model == 0 && t.cfg.auth.net == 0 && t.cfg.auth.nsites == 0);
++
++	// Its channel: last in the zone, the safe stand-in record with a tag of kind 1 on system 0, receive only
++	zone_t z;
++	CHECK(codeplug_zone(0, &z) && z.count == size + 1u && z.channels[size] == number);
++	channel_t ch;
++	CHECK(codeplug_channel(number, &ch));
++	CHECK(ch.kind == CODEPLUG_KIND_DMR_TRUNK && ch.system == 0 && ch.rx_only);
++	CHECK(ch.mode == RADIO_MODE_DMR && ch.rx_hz == 451012500u && strcmp(ch.name, "Club T3") == 0);
++
++	trunk_sys_t l[8];
++	CHECK(trunk_sys_list(l, 8) == 1);
++	CHECK(l[0].n == 0 && l[0].type == TRUNK_SYS_T3 && l[0].cc == 3 && l[0].listen_only && l[0].ctl_hz == 451012500u);
++	CHECK(strcmp(l[0].name, "Club T3") == 0);
++
++	// Changed: its CC, name and control channel
++	l[0].cc = 7;
++	l[0].ctl_hz = 452500000u;
++	strcpy(l[0].name, "Club 2");
++	CHECK(trunk_sys_change(&l[0]) == TRUNK_ADD_OK);
++	CHECK(radio_t3_load(0, &t) && t.cc == 7 && t.cfg.nctrl == 1 && t.cfg.ctrl[0].rx_hz == 452500000u);
++	CHECK(trunk_sys_list(l, 8) == 1 && l[0].cc == 7 && strcmp(l[0].name, "Club 2") == 0);
++	// A type change isn't one
++	l[0].type = TRUNK_SYS_P25;
++	CHECK(trunk_sys_change(&l[0]) == TRUNK_ADD_GONE);
++}
++
++static void test_p25_add(void)
++{
++	fresh();
++	trunk_sys_t s = sys(TRUNK_SYS_P25, 453612500u, 0, 0x293, "County P25");
++	uint16_t number = 0;
++	CHECK(trunk_sys_add(&s, 0, zone_size(), &number, NULL) == TRUNK_ADD_OK && number != 0);
++	channel_t ch;
++	CHECK(codeplug_channel(number, &ch) && ch.kind == CODEPLUG_KIND_P25_TRUNK && ch.system == 0 && ch.rx_only);
++	p25_trunk_cfg_t c;
++	CHECK(p25_trunk_load(number, &ch, &c));
++	CHECK(c.listen_only && c.ctl_count == 1 && c.ctl[0].rx_hz == 453612500u && c.ctl[0].chan == 0);
++	CHECK(c.sys.wacn == P25_CP_WACN_ANY && c.sys.sysid == P25_CP_SYSID_ANY && c.sys.cc_nac == 0x293);
++	CHECK(c.follow_all && c.iden_set == 0);
++
++	// NAC any
++	s = sys(TRUNK_SYS_P25, 454000000u, 0, TRUNK_SYS_NAC_ANY, "Any NAC");
++	CHECK(trunk_sys_add(&s, 0, zone_size(), &number, NULL) == TRUNK_ADD_OK);
++	CHECK(codeplug_channel(number, &ch) && ch.system == 1 && p25_trunk_load(number, &ch, &c));
++	CHECK(c.sys.cc_nac == P25_NAC_ANY);
++	trunk_sys_t l[8];
++	CHECK(trunk_sys_list(l, 8) == 2 && l[0].nac == 0x293 && l[1].nac == TRUNK_SYS_NAC_ANY);
++}
++
++static void test_delete(void)
++{
++	fresh();
++	trunk_sys_t a = sys(TRUNK_SYS_T3, 451012500u, 1, TRUNK_SYS_NAC_ANY, "A");
++	trunk_sys_t b = sys(TRUNK_SYS_P25, 453612500u, 0, TRUNK_SYS_NAC_ANY, "B");
++	uint16_t na = 0, nb = 0;
++	CHECK(trunk_sys_add(&a, 0, zone_size(), &na, NULL) == TRUNK_ADD_OK);
++	CHECK(trunk_sys_add(&b, 0, zone_size(), &nb, NULL) == TRUNK_ADD_OK);
++	CHECK(trunk_sys_delete(0) == TRUNK_ADD_OK);
++	radio_t3_setup_t t;
++	CHECK(!radio_t3_load(0, &t));
++	channel_t ch;
++	// Its channel stays, on no system (unavailable: receive only on its record); the other system's is untouched
++	CHECK(codeplug_channel(na, &ch) && ch.kind == CODEPLUG_KIND_DMR_TRUNK && ch.system == CODEPLUG_SYSTEM_NONE);
++	CHECK(codeplug_channel(nb, &ch) && ch.system == 1);
++	trunk_sys_t l[8];
++	CHECK(trunk_sys_list(l, 8) == 1 && l[0].n == 1);
++	// No entry of system 0 is left for a new system 0 to take
++	codeplug_sys_entry_t e;
++	int at = -1;
++	CHECK(codeplug_sys_entry_next(&at, 0, CODEPLUG_ENTRY_CHANNEL, &e, NULL, 0) < 0);
++	uint16_t nc = 0;
++	trunk_sys_t c = sys(TRUNK_SYS_T3, 452000000u, 2, TRUNK_SYS_NAC_ANY, "C");
++	CHECK(trunk_sys_add(&c, 0, zone_size(), &nc, NULL) == TRUNK_ADD_OK);
++	CHECK(radio_t3_load(0, &t) && t.cfg.nctrl == 1 && t.cfg.ctrl[0].rx_hz == 452000000u);
++	CHECK(codeplug_channel(na, &ch) && ch.system == CODEPLUG_SYSTEM_NONE);
++	CHECK(trunk_sys_delete(8) == TRUNK_ADD_BAD);
++}
++
++static void test_limits(void)
++{
++	fresh();
++	for (int i = 0; i < 8; i++) {
++		trunk_sys_t s = sys(TRUNK_SYS_T3, 451000000u + (uint32_t)i * 12500u, 1, TRUNK_SYS_NAC_ANY, "S");
++		CHECK(trunk_sys_add(&s, 0, zone_size(), NULL, NULL) == TRUNK_ADD_OK);
++	}
++	trunk_sys_t s = sys(TRUNK_SYS_T3, 452000000u, 1, TRUNK_SYS_NAC_ANY, "Ninth");
++	uint16_t before = zone_size();
++	CHECK(trunk_sys_add(&s, 0, before, NULL, NULL) == TRUNK_ADD_SYSTEMS_FULL);
++	CHECK(zone_size() == before);
++	trunk_sys_t l[8];
++	CHECK(trunk_sys_list(l, 8) == 8);
++
++	fresh();
++	uint16_t free_number = codeplug_free_channel();
++	s = sys(TRUNK_SYS_T3, 451000000u, 16, TRUNK_SYS_NAC_ANY, "x");
++	CHECK(trunk_sys_add(&s, 0, 1, NULL, NULL) == TRUNK_ADD_BAD);
++	s = sys(TRUNK_SYS_P25, 451000000u, 0, 0xF7E, "x");
++	CHECK(trunk_sys_add(&s, 0, 1, NULL, NULL) == TRUNK_ADD_BAD);
++	s = sys(TRUNK_SYS_T3, 0, 1, TRUNK_SYS_NAC_ANY, "x");
++	CHECK(trunk_sys_add(&s, 0, 1, NULL, NULL) == TRUNK_ADD_BAD);
++	s = sys(2, 451000000u, 1, TRUNK_SYS_NAC_ANY, "x");
++	CHECK(trunk_sys_add(&s, 0, 1, NULL, NULL) == TRUNK_ADD_BAD);
++	// A zone that refuses the channel leaves nothing behind
++	s = sys(TRUNK_SYS_T3, 451000000u, 1, TRUNK_SYS_NAC_ANY, "x");
++	zone_edit_result_t zr = ZONE_EDIT_OK;
++	CHECK(trunk_sys_add(&s, 5, 0, NULL, &zr) == TRUNK_ADD_ZONE && zr == ZONE_EDIT_NO_ZONE);
++	CHECK(trunk_sys_list(l, 8) == 0);
++	CHECK(codeplug_free_channel() == free_number);
++}
++
++int main(void)
++{
++	test_t3_add();
++	test_p25_add();
++	test_delete();
++	test_limits();
++	printf("# trunkAddTest: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
++	return failures != 0;
++}
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index 67d22f5..cbd14f6 100644
+index 67d22f5..373f9d3 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -32,10 +32,16 @@
+@@ -32,10 +32,20 @@
  #define ADV_BELOW_DIAG_N	0
  #endif
  
-+// Tools' last row before WTDW's Locations, which is appended after every other tool
-+#if CONFIG_DMR_USBD_RX
++// Tools' last row before WTDW's Locations and Trunked systems, which are appended after every other tool
++#define TOOLS_TSYS	(CONFIG_TRUNK_ADD && CONFIG_CHANNEL_EDIT && (CONFIG_AIR_AES || CONFIG_NXDN))
++#define TOOLS_TAIL_N	(CONFIG_DMR_USBD_RX + TOOLS_TSYS)
++#if TOOLS_TAIL_N == 2
++#define TOOLS_LAST "ok 6 up up up"
++#elif TOOLS_TAIL_N == 1
 +#define TOOLS_LAST "ok 6 up up"
 +#else
 +#define TOOLS_LAST "ok 6 up"
@@ -3431,7 +4650,7 @@ index 67d22f5..cbd14f6 100644
  #endif
  
  static int fails, flows_run;
-@@ -151,7 +157,10 @@ static const flow_t flows[] = {
+@@ -151,7 +161,10 @@ static const flow_t flows[] = {
  	{ "P25 dual watch: A in P25", "dlmode:p25", "quick 7", "dual=1 sel=A shows=P25 hides=No_tone hides=12.5k", 2, false },
  #if CONFIG_P25_TRUNK
  	// A trunked channel: the talk line says what the follower does, never what PTT calls (it is receive only)
@@ -3443,7 +4662,7 @@ index 67d22f5..cbd14f6 100644
  	  0, false },
  	{ "P25 trunked home: control channel", "dlmode:p25", "p25t:2", "screen=home shows=Control_channel hides=RX_only",
  	  0, false },
-@@ -273,11 +282,11 @@ static const flow_t flows[] = {
+@@ -273,11 +286,11 @@ static const flow_t flows[] = {
  	{ "Tools omits Hotspot, USB network and Single-freq repeater", "", "ok 6",
  	  "screen=tools hides=Hotspot hides=USB_network hides=Single-freq_repeater", 2, false },
  #if CONFIG_RSSI_GRAPH
@@ -3451,7 +4670,7 @@ index 67d22f5..cbd14f6 100644
 -	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6, false },
 -	{ "RSSI graph shows a gap for unavailable measurements", "ok 6 up ok rssi:-113", "rssi:0",
 +	{ "RSSI graph from Tools", "", TOOLS_LAST " ok rssi:-113 expect:screen=rssi-graph expect:shows=-113 up ok rssi:-72",
-+	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6 + CONFIG_DMR_USBD_RX, false },
++	  "screen=rssi-graph shows=-72 shows=10_s shows=Auto", 6 + TOOLS_TAIL_N, false },
 +	{ "RSSI graph shows a gap for unavailable measurements", TOOLS_LAST " ok rssi:-113", "rssi:0",
  	  "screen=rssi-graph shows=--_dBm", 0, false },
 -	{ "RSSI graph exits with Back", "ok 6 up ok", "back", "screen=tools", 1, false },
@@ -3459,16 +4678,16 @@ index 67d22f5..cbd14f6 100644
  #endif
  	{ "Tools shortcut 3 opens Roaming", "ok 6", "3", "screen=roaming", 1, false },
  	{ "Tools shortcut opens APRS", "ok 6", SIM_TOOLS_APRS, "screen=aprs", 1, false },
-@@ -336,7 +345,7 @@ static const flow_t flows[] = {
+@@ -336,7 +349,7 @@ static const flow_t flows[] = {
  	{ "DMR encrypted RX without a usable cipher warns", "cipher:ready", "rx:9991234,201,e", "nomarkbefore=Joe shows=Encrypted:", 0, false },
  	{ "DMR clear RX ignores the transmit key", "cipher:ready", "rx:9991234,201,g", "nomarkbefore=Joe hides=Encrypted:", 0, false },
  #if CONFIG_TONE_SCAN
 -	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH, false },
-+	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH + CONFIG_DMR_USBD_RX, false },
++	{ "11 tone search opens on FM", "down tone-search", TOOLS_LAST_EXISTING " ok", "screen=tonescan shows=Search_CTCSS", 4 + CONFIG_RSSI_GRAPH + TOOLS_TAIL_N, false },
  	{ "11 tone search shows the detected DCS code", "down tone-search " TOOLS_LAST_EXISTING " ok", "down ok",
  	  "screen=tonescan shows=D023I", 2, false },
  #endif
-@@ -1159,12 +1168,12 @@ static const flow_t flows[] = {
+@@ -1159,12 +1172,29 @@ static const flow_t flows[] = {
  	{ "S VFO DMR: Up past AES-128 reaches Enhanced", "vfokey quick 4 back", "quick 5 up up up up ok", "vfoaes=777", 7,
  	  false },
  	// Tools, Trunk table on an NXDN VFO: a voice channel number and its RX frequency, typed without the point
@@ -3479,15 +4698,32 @@ index 67d22f5..cbd14f6 100644
 -	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", "ok 6 up ok ok 9 ok 1 2 ok",
 -	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10, false },
 +	{ "S NXDN trunk table: add a voice channel", "nxdn vfokey quick 4 4 4 back", TOOLS_LAST " ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok",
-+	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19 + CONFIG_DMR_USBD_RX, false },
++	  "screen=trunk-table shows=748 shows=464.678125 toast=Saved", 19 + TOOLS_TAIL_N, false },
 +	{ "S NXDN trunk table: # deletes a row", "nxdn vfokey quick 4 4 4 back", TOOLS_LAST " ok ok 7 4 8 ok 4 6 4 6 7 8 1 2 5 ok ctx",
-+	  "screen=trunk-table hides=748 toast=Deleted", 20 + CONFIG_DMR_USBD_RX, false },
++	  "screen=trunk-table hides=748 toast=Deleted", 20 + TOOLS_TAIL_N, false },
 +	{ "S NXDN trunk table: a short frequency is refused", "nxdn vfokey quick 4 4 4 back", TOOLS_LAST " ok ok 9 ok 1 2 ok",
-+	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10 + CONFIG_DMR_USBD_RX, false },
++	  "screen=trunk-table hides=Ch_9 toast=Type_MHz_and_decimals,_no_point", 10 + TOOLS_TAIL_N, false },
++#if TOOLS_TSYS
++	// Tools, Trunked systems (WTDW): add a listen-only Tier III or P25 system without the CPS; # twice deletes one
++	{ "S Trunked systems: add a Tier III system", "",
++	  "ok 6 up ok ok down ok 4 5 1 0 1 2 5 ok down ok back 3 ok down down ok up",
++	  "screen=trunk-systems shows=T3_451.0125 shows=T3_CC3 toast=Added:_last_in_this_zone", 24, false },
++	{ "S Trunked systems: add a P25 system with a NAC", "",
++	  "ok 6 up ok ok ok down ok 4 5 3 6 1 2 5 ok down ok 2 9 3 ok down down ok up",
++	  "screen=trunk-systems shows=P25_453.6125 shows=P25_293 toast=Added:_last_in_this_zone", 26, false },
++	{ "S Trunked systems: a system needs its control channel", "", "ok 6 up ok ok down down down down ok",
++	  "screen=trunk-system toast=Set_the_control_channel_first", 10, false },
++	{ "S Trunked systems: # twice deletes a system", "", "ok 6 up ok down down ctx ctx",
++	  "screen=trunk-systems shows=WTDW_Jackson hides=TACN_Madison toast=Deleted", 8, false },
++	{ "S Trunked systems: one # only asks", "", "ok 6 up ok down down ctx",
++	  "screen=trunk-systems shows=#_again:_delete", 7, false },
++	{ "S Trunked systems: OK changes a system's color code", "", "ok 6 up ok down ok down ok back 7 ok down down ok",
++	  "screen=trunk-systems shows=T3_CC7 toast=Saved", 14, false },
++#endif
  	{ "S NXDN trunk table: hidden off NXDN", "", "ok 6", "screen=tools hides=Trunk_table", 2, false },
  	{ "S VFO NXDN: digits type an AES ID", "nxdn vfokey quick 4 4 4 back", "quick 3 0 ok", "vfoaes=0", 4, false },
  #if CONFIG_NXDN_SCRAMBLER
-@@ -1200,7 +1209,7 @@ static const flow_t flows[] = {
+@@ -1200,7 +1230,7 @@ static const flow_t flows[] = {
  	  "screen=zone focus=05_Metro_DMR toast=System_not_set_up", 3, false },
  	{ "T Home on a trunked channel: the system and Ready", "t3 dlpos:3", "", "screen=home shows=County shows=Ready hides=CC",
  	  0, false },
@@ -3496,7 +4732,7 @@ index 67d22f5..cbd14f6 100644
  	{ "T Home on the fallback channel", "t3 dlpos:3 t3state:fallback", "", "screen=home shows=Fallback", 0, false },
  	{ "T back on the system", "t3 dlpos:3 t3state:fallback", "t3state:back", "screen=home toast=Back_on_County", 0, false },
  	{ "T Home on a channel without its system", "t3 dlpos:5", "", "screen=home shows=System_not_set_up", 0, false },
-@@ -1568,6 +1577,9 @@ static const flow_t flows_k[] = {
+@@ -1568,6 +1598,9 @@ static const flow_t flows_k[] = {
  #endif
  #if CONFIG_YSF
  	  " ok ok"	// DG-ID up and down, the last two values
@@ -3506,7 +4742,7 @@ index 67d22f5..cbd14f6 100644
  #endif
  	  , "ok", "set47=0", 1,
  	  false },
-@@ -2670,6 +2682,13 @@ static void home_name_layout_checks(void)
+@@ -2670,6 +2703,13 @@ static void home_name_layout_checks(void)
  	static const char frequency[] = "453.625";
  	char error[256], issues[1][160];
  	sim_reset(sim_geom_find("240x320i10x5"), SIM_MAP_K);
@@ -3520,7 +4756,7 @@ index 67d22f5..cbd14f6 100644
  	int name = sim_text_height(channel), freq = sim_text_height(frequency);
  	if (name == 0 || freq <= name ||
  	    !sim_run("ok 7 2 down down down down down down down down down expect:shows=Large_channel_name ok long:back wait:2000",
-@@ -2702,7 +2721,7 @@ static void factory_menu_icon_checks(void)
+@@ -2702,7 +2742,7 @@ static void factory_menu_icon_checks(void)
      for (unsigned g = 0; g < 2; ++g) {
          char err[240] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
@@ -3529,7 +4765,7 @@ index 67d22f5..cbd14f6 100644
              printf("FAIL menu icons setup [%s]: %s\n", sizes[g], err); fails++; continue;
          }
          for (unsigned focus = 0; focus < 7; ++focus) {
-@@ -2747,7 +2766,7 @@ static void factory_digital_checks(void)
+@@ -2747,7 +2787,7 @@ static void factory_digital_checks(void)
              char err[240] = "", cmd[120], issues[1][160];
              sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
              snprintf(cmd, sizeof cmd, "dlmode:%s battery:100", modes[m].mode);
@@ -3538,7 +4774,7 @@ index 67d22f5..cbd14f6 100644
                  !sim_run(cmd, err, sizeof err)) { printf("FAIL Classic setup %s %s: %s\n", sizes[g], modes[m].mode, err); fails++; continue; }
              if (m == 0 && !sim_run("expect:shows=S0 expect:shows=CC expect:shows=TS", err, sizeof err)) { printf("FAIL Classic DMR persistent fields: %s\n", err); fails++; }
              if (m != 0) {
-@@ -2806,7 +2825,7 @@ static void factory_wiresx_checks(void)
+@@ -2806,7 +2846,7 @@ static void factory_wiresx_checks(void)
      for (unsigned i = 0; i < 2; ++i) {
          char err[256] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -3547,7 +4783,7 @@ index 67d22f5..cbd14f6 100644
              printf("FAIL Classic WIRES-X setup %s: %s\n", sizes[i], err); fails++; continue;
          }
          const char *paths[] = {"quick 9 expect:screen=wiresx back back", "quick 9 expect:screen=wiresx ok expect:shows=Waiting_for_node back back", "quick 9 expect:screen=wiresx down ok 0 0 0 1 4 ok expect:shows=Waiting_for_node back back"};
-@@ -2828,7 +2847,7 @@ static void factory_dual_zone_checks(void)
+@@ -2828,7 +2868,7 @@ static void factory_dual_zone_checks(void)
      for (unsigned i = 0; i < 2; ++i) {
          char err[256] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -3556,7 +4792,7 @@ index 67d22f5..cbd14f6 100644
              printf("FAIL Classic two zones [%s]: %s %s\n", sizes[i], err, err[0] ? "" : issues[0]); fails++;
          } else printf("# PASS Classic two zones, frequencies and idle meters [%s]\n", sizes[i]);
      }
-@@ -2841,7 +2860,7 @@ static void factory_classic_checks(void)
+@@ -2841,7 +2881,7 @@ static void factory_classic_checks(void)
      for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
          char err[240] = "", issues[1][160];
          sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
@@ -3565,7 +4801,7 @@ index 67d22f5..cbd14f6 100644
                       "expect:shows=Factory_Classic long:back wait:2000", err, sizeof err) ||
              ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_FACTORY ||
              !sim_run("reboot battery:100 expect:shows=100%", err, sizeof err) ||
-@@ -2934,7 +2953,7 @@ static void centered_home_checks(void)
+@@ -2934,7 +2974,7 @@ static void centered_home_checks(void)
  		char err[240] = "", issues[1][160];
  		sim_reset(sim_geom_find(sizes[i]), SIM_MAP_K);
  		int old_height = ui_layout.strip_h;
@@ -3574,7 +4810,7 @@ index 67d22f5..cbd14f6 100644
  			     "expect:shows=Centered_Home long:back wait:2000 expect:shows=Local_repeaters "
  			     "expect:centered=COUNTY_DMR expect:centered=TG_3100_USA", err, sizeof err) ||
  		    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_CENTERED || ui_layout.strip_h <= old_height ||
-@@ -3160,8 +3179,22 @@ int main(int argc, char **argv)
+@@ -3160,8 +3200,22 @@ int main(int argc, char **argv)
  #endif
  	{
  		char err[256];
@@ -3598,7 +4834,7 @@ index 67d22f5..cbd14f6 100644
  			printf("FAIL kawaii startup preserves owner text and replaces branding: %s\n", err);
  			fails++;
  		}
-@@ -3217,6 +3250,19 @@ int main(int argc, char **argv)
+@@ -3217,6 +3271,19 @@ int main(int argc, char **argv)
  	about_checks();
  	compact_dmr_recent_checks();
  	call_screen_checks();
