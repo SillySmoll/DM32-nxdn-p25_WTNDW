@@ -3836,7 +3836,7 @@ index 7c026d9..be1a012 100644
  } input_action_t;
  
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index eb47135..972b056 100644
+index eb47135..aed7994 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
 @@ -383,7 +383,7 @@ RCORE   := radioCoreTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_ke
@@ -3848,7 +3848,7 @@ index eb47135..972b056 100644
             $(CORE)/radio/pa_sweep.c $(CORE)/radio/pa_keyrun.c \
             $(POSLIB) $(CORE)/ui/ui_svc_position.c $(CORE)/ui/i18n.c
  
-@@ -1927,6 +1927,16 @@ run-t3cp: t3CodeplugTest
+@@ -1927,6 +1927,20 @@ run-t3cp: t3CodeplugTest
  	./t3CodeplugTest
  .PHONY: run-t3cp
  
@@ -3861,6 +3861,10 @@ index eb47135..972b056 100644
 +trunkAddTest: $(TRUNKADD) $(wildcard $(CORE)/codeplug/*.h $(CORE)/radio/radio_trunk.h $(CORE)/p25/*.h)
 +	$(CC) $(CFLAGS) -I$(ROOT)/hal -I. -Wshadow -DCONFIG_AIR=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_TRUNK_ADD=1 \
 +		-o $@ $(TRUNKADD)
++run: run-trunkadd
++run-trunkadd: trunkAddTest
++	./trunkAddTest
++.PHONY: run-trunkadd
 +
  t3MsTest: t3MsTest.c $(T3PDU) $(CORE)/dmr/trunk/t3_ms.c $(wildcard $(CORE)/dmr/trunk/*.h)
  	$(CC) $(CFLAGS) -o $@ t3MsTest.c $(T3PDU) $(CORE)/dmr/trunk/t3_ms.c
