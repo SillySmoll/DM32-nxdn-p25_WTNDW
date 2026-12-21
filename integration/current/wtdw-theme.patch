@@ -2151,17 +2151,16 @@ index e717187..f02fda8 100644
  	[SCR_NXDN_CHMAP] = &chmap_screen,
  #endif
 diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
-index 5ba9858..e350e39 100644
+index 5ba9858..5698406 100644
 --- a/core/ui/ui_nav.h
 +++ b/core/ui/ui_nav.h
-@@ -83,10 +83,15 @@ typedef enum {
- 	SCR_KEY_TEXT,			// a key or a number typed on the radio (Quick settings VFO key: *; Trunk table)
- #endif
+@@ -85,8 +85,15 @@ typedef enum {
  #if CONFIG_CHANNEL_EDIT && CONFIG_NXDN
--	SCR_NXDN_CHMAP,			// Tools, Trunk table: an NXDN trunked channel's voice channel table
-+	SCR_NXDN_CHMAP,
-+	SCR_TSYS, SCR_TSYS_EDIT,		// Tools > Trunked systems: the list; one added or changed (WTDW)			// Tools, Trunk table: an NXDN trunked channel's voice channel table
+ 	SCR_NXDN_CHMAP,			// Tools, Trunk table: an NXDN trunked channel's voice channel table
  #endif
++#if CONFIG_TRUNK_ADD && CONFIG_CHANNEL_EDIT && (CONFIG_AIR_AES || CONFIG_NXDN)
++	SCR_TSYS, SCR_TSYS_EDIT,	// Tools > Trunked systems: the list; one added or changed (WTDW; ui_menus.c UI_TSYS)
++#endif
  #if CONFIG_MONITOR_SCAN
  	SCR_AUTO_SITE,
 +#endif
