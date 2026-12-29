@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# WTDW: publish this repository's GitHub Pages site, which points at the WTDW website, without a firmware build
+# (Actions > Pages redirect > Run workflow). The firmware workflow's web-cps job publishes the same after each release.
+name: Pages redirect
+
+on:
+  workflow_dispatch:
+
+permissions:
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  redirect:
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Lay out the site
+        run: |
+          set -eu
+          SITE=https://sillysmoll.github.io/WTDW-CPS-Android
+          page() {	# page <path in this site> <path in the WTDW website>
+            mkdir -p "site/$1"
+            printf '%s\n' '<!doctype html><meta charset="utf-8"><title>WTDW DM-32</title>' \
+              "<meta http-equiv=\"refresh\" content=\"0; url=$SITE/$2\"><link rel=\"canonical\" href=\"$SITE/$2\">" \
+              "<a href=\"$SITE/$2\">WTDW CPS &amp; Flasher</a>" > "site/$1/index.html"
+          }
+          page . en/
+          page en en/
+          page en/codeplug en/codeplug/
+          page codeplug codeplug/
+          page en/flash en/flash/
+          page flash flash/
+          touch site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

@@ -13,6 +13,8 @@ name: Firmware
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - .github/workflows/pages-redirect.yml
   pull_request:
     branches: [main]
   workflow_dispatch:
